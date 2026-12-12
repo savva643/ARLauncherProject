@@ -149,7 +149,11 @@ void LidarOdometry::report(int64_t tNs, bool ok, double inlierRatio, double rmse
     const double inl = m_statOk > 0 ? m_statInl / m_statOk : 0.0;
     const double err = m_statOk > 0 ? m_statRmse / m_statOk : 0.0;
     const double pts = m_statFrames > 0 ? m_statValid / m_statFrames : 0.0;
-    const bool verbose = std::getenv("LIDAR_DEBUG") || std::getenv("ARL_LIDAR_STATS");
+    const auto envOn = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && *v && !(v[0] == '0' && v[1] == '\0');
+    };
+    const bool verbose = envOn("LIDAR_DEBUG") || envOn("ARL_LIDAR_STATS");
     if (verbose || ratio < 0.5) {
         std::printf("[lidar] %.0f%% of %d frames aligned: inliers %.2f, rmse %.1f mm, %.0f pts, %d keyframes, t=(%.2f %.2f %.2f)%s\n",
                     ratio * 100.0, m_statFrames, inl, err * 1000.0, pts, keyframes, m_pose.t.x, m_pose.t.y, m_pose.t.z,
@@ -501,7 +505,8 @@ LidarOdometry::Result LidarOdometry::process(int64_t tNs, const float* depth, in
         }
     }
 
-    if (std::getenv("LIDAR_DEBUG") && (std::getenv("LIDAR_DEBUG")[0] == '2' || out.revisit || out.newKeyframe || !out.ok || out.degenerate))
+    const char* dbg = std::getenv("LIDAR_DEBUG");
+    if (dbg && dbg[0] != '0' && (dbg[0] == '2' || out.revisit || out.newKeyframe || !out.ok || out.degenerate))
         std::printf("[lidar %.2f] ok=%d rev=%d new=%d deg=%d rmse=%.4f inl=%.2f kf=%d t=(%.3f %.3f %.3f)\n", tNs * 1e-9, out.ok,
                     out.revisit, out.newKeyframe, out.degenerate, out.rmse, out.inlierRatio, m_keyframes[size_t(m_current)].id,
                     m_pose.t.x, m_pose.t.y, m_pose.t.z);
