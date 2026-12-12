@@ -33,8 +33,12 @@ public:
         float minNormalDot = 0.7f;
         float keyframeDist = 0.25f;      // новый ключевой кадр через 25 см ...
         float keyframeAngleDeg = 20.0f;  // ... или 20°
-        float minInlierRatio = 0.30f;
-        float maxRmse = 0.04f;
+        float minInlierRatio = 0.20f;   // доля точек, совпавших с ключевым кадром (реальный LiDAR шумнее синтетики)
+        float maxRmse = 0.05f;
+        int minInliers = 60;             // минимум точек в ICP
+        int minValidInit = 250;          // минимум точек с нормалями для старта одометрии
+        int minValidIcp = 150;           // минимум точек, чтобы пробовать ICP
+        float finalDist = 0.08f;         // окно ассоциации на последней итерации, м
         size_t maxKeyframes = 300;
         double rotPrior = 0.05;          // вес поворота от IMU, м^2 на радиан^2 на точку
         double transPrior = 0.02;        // вес предсказанного смещения на точку
@@ -61,6 +65,8 @@ public:
 
     LidarOdometry();
     explicit LidarOdometry(const Config& cfg);
+    /// Пороги по умолчанию + переопределение через ARL_ICP_* (без пересборки)
+    static Config configFromEnv();
 
     void reset();
 
@@ -125,6 +131,7 @@ private:
     IcpResult align(const Frame& src, const Keyframe& key, const Pose& keyFromCamInit,
                     const AlignParams* params = nullptr) const;
     void updateFloor(const Frame& f, const Pose& pose);
+    void report(int64_t tNs, bool ok, double inlierRatio, double rmse, int valid, int keyframes);
     int findKeyframeNear(const Pose& pose, int exclude) const;
 
     Config m_cfg;
@@ -139,6 +146,15 @@ private:
     int m_failures = 0;
     bool m_floorValid = false;
     double m_floorZ = 0.0;
+
+    // статистика для диагностики (сводка раз в 2 с)
+    int64_t m_statT0 = 0;
+    int m_statFrames = 0;
+    int m_statOk = 0;
+    double m_statInl = 0.0;
+    double m_statRmse = 0.0;
+    double m_statValid = 0.0;
+    bool m_reportedFirst = false;
 };
 
 } // namespace LensEngine

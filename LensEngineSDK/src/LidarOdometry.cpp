@@ -94,9 +94,75 @@ double minEigen3(const double A[3][3])
 
 } // namespace
 
-LidarOdometry::LidarOdometry() : m_cfg() {}
+namespace {
+
+// Пороги ICP можно подстроить под конкретный iPhone без пересборки
+double envDouble(const char* name, double def)
+{
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    return end != v ? x : def;
+}
+
+} // namespace
+
+LidarOdometry::LidarOdometry() : m_cfg(configFromEnv()) {}
 
 LidarOdometry::LidarOdometry(const Config& cfg) : m_cfg(cfg) {}
+
+LidarOdometry::Config LidarOdometry::configFromEnv()
+{
+    Config c;
+    c.minInlierRatio = float(envDouble("ARL_ICP_MIN_INLIER_RATIO", c.minInlierRatio));
+    c.maxRmse = float(envDouble("ARL_ICP_MAX_RMSE", c.maxRmse));
+    c.minInliers = int(envDouble("ARL_ICP_MIN_INLIERS", c.minInliers));
+    c.minValidInit = int(envDouble("ARL_ICP_MIN_POINTS", c.minValidInit));
+    c.minValidIcp = int(envDouble("ARL_ICP_MIN_POINTS_ICP", c.minValidIcp));
+    c.finalDist = float(envDouble("ARL_ICP_FINAL_DIST", c.finalDist));
+    c.step = int(envDouble("ARL_ICP_STEP", c.step));
+    c.transPrior = envDouble("ARL_ICP_TRANS_PRIOR", c.transPrior);
+    return c;
+}
+
+// Сводка раз в 2 с: сколько кадров совпало, какие ошибка и доля точек. Если совпадений мало —
+// позиция по LiDAR ненадёжна, и это видно сразу, без гадания по симптомам
+void LidarOdometry::report(int64_t tNs, bool ok, double inlierRatio, double rmse, int valid, int keyframes)
+{
+    if (!m_reportedFirst) {
+        m_reportedFirst = true;
+        std::printf("[lidar] first depth map: %d points with normals (need %d to start), %d keyframes\n", valid, m_cfg.minValidInit,
+                    keyframes);
+    }
+    ++m_statFrames;
+    if (ok) {
+        ++m_statOk;
+        m_statInl += inlierRatio;
+        m_statRmse += rmse;
+    }
+    m_statValid += valid;
+    if (m_statT0 == 0) m_statT0 = tNs;
+    if (tNs - m_statT0 < 2'000'000'000LL) return;
+
+    const double ratio = m_statFrames > 0 ? double(m_statOk) / double(m_statFrames) : 0.0;
+    const double inl = m_statOk > 0 ? m_statInl / m_statOk : 0.0;
+    const double err = m_statOk > 0 ? m_statRmse / m_statOk : 0.0;
+    const double pts = m_statFrames > 0 ? m_statValid / m_statFrames : 0.0;
+    const bool verbose = std::getenv("LIDAR_DEBUG") || std::getenv("ARL_LIDAR_STATS");
+    if (verbose || ratio < 0.5) {
+        std::printf("[lidar] %.0f%% of %d frames aligned: inliers %.2f, rmse %.1f mm, %.0f pts, %d keyframes, t=(%.2f %.2f %.2f)%s\n",
+                    ratio * 100.0, m_statFrames, inl, err * 1000.0, pts, keyframes, m_pose.t.x, m_pose.t.y, m_pose.t.z,
+                    ratio < 0.5 ? "  <-- position unreliable" : "");
+        std::fflush(stdout);
+    }
+    m_statT0 = tNs;
+    m_statFrames = 0;
+    m_statOk = 0;
+    m_statInl = 0.0;
+    m_statRmse = 0.0;
+    m_statValid = 0.0;
+}
 
 void LidarOdometry::reset()
 {
@@ -179,7 +245,7 @@ LidarOdometry::IcpResult LidarOdometry::align(const Frame& src, const Keyframe& 
     bool degenerate = false;
 
     for (int it = 0; it < iters; ++it) {
-        const double maxD = P.startDist + (0.05 - P.startDist) * double(it) / double(iters - 1);
+        const double maxD = P.startDist + (m_cfg.finalDist - P.startDist) * double(it) / double(iters - 1);
         const double maxD2 = maxD * maxD;
         const glm::dmat3 R = glm::mat3_cast(T.q);
         double H[6][6] = {};
@@ -216,7 +282,7 @@ LidarOdometry::IcpResult LidarOdometry::align(const Frame& src, const Keyframe& 
             ++inliers;
             sse += r * r;
         }
-        if (inliers < 100) return res;
+        if (inliers < m_cfg.minInliers) return res;
         for (int a = 0; a < 6; ++a)
             for (int b = a + 1; b < 6; ++b) H[a][b] = H[b][a];
 
@@ -227,7 +293,8 @@ LidarOdometry::IcpResult LidarOdometry::align(const Frame& src, const Keyframe& 
         // Приоры: поворот — к IMU, смещение — к предсказанию (IMU/скорость). В хорошо видимых направлениях
         // решает геометрия (её вес в 10-30 раз больше), в слабых — предсказание, и шум ICP туда не копится.
         const double lr = m_cfg.rotPrior * P.rotPriorScale * inliers;
-        const double lt = m_cfg.transPrior * P.transPriorScale * inliers;
+        // Смещение вдоль стены не наблюдается — держим его на предсказании, а не на шуме ICP
+        const double lt = m_cfg.transPrior * P.transPriorScale * inliers * (degenerate ? 20.0 : 1.0);
         const glm::dvec3 dt = T.t - keyFromCamInit.t;
         for (int a = 0; a < 3; ++a) {
             H[a][a] += lr;
@@ -324,7 +391,10 @@ LidarOdometry::Result LidarOdometry::process(int64_t tNs, const float* depth, in
     buildFrame(depth, width, height, fx, fy, cx, cy, cur);
 
     if (!m_havePose) {
-        if (cur.valid < 500) return out;
+        if (cur.valid < m_cfg.minValidInit) {
+            report(tNs, false, 0.0, 0.0, cur.valid, 0);
+            return out;
+        }
         // Первая карта: мир задаёт IMU (гравитация — Z, рысканье — как у трекера головы), позиция 0
         m_pose.q = imuWorldFromCam;
         m_pose.t = glm::dvec3(0.0);
@@ -353,7 +423,7 @@ LidarOdometry::Result LidarOdometry::process(int64_t tNs, const float* depth, in
 
     IcpResult icp;
     int keyIndex = m_current;
-    if (cur.valid >= 300) {
+    if (cur.valid >= m_cfg.minValidIcp) {
         const Keyframe& key = m_keyframes[size_t(m_current)];
         icp = align(cur, key, compose(inverse(key.pose), pred));
         if (!icp.ok) {
@@ -435,6 +505,7 @@ LidarOdometry::Result LidarOdometry::process(int64_t tNs, const float* depth, in
         std::printf("[lidar %.2f] ok=%d rev=%d new=%d deg=%d rmse=%.4f inl=%.2f kf=%d t=(%.3f %.3f %.3f)\n", tNs * 1e-9, out.ok,
                     out.revisit, out.newKeyframe, out.degenerate, out.rmse, out.inlierRatio, m_keyframes[size_t(m_current)].id,
                     m_pose.t.x, m_pose.t.y, m_pose.t.z);
+    report(tNs, out.ok, out.inlierRatio, out.rmse, cur.valid, int(m_keyframes.size()));
     out.pose = m_pose;
     out.keyframes = int(m_keyframes.size());
     out.hasFloor = m_floorValid;

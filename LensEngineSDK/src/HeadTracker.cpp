@@ -168,7 +168,7 @@ void HeadTracker::addImu(int64_t tNs, const glm::dvec3& gyro, const glm::dvec3& 
     // Позиция между позами LiDAR/VIO: интегрируем ускорение в мире (без гравитации).
     // Без поз дольше 0.4 с — держим позицию (двойной интеграл акселерометра быстро «уплывает»).
     if (m_posValid) {
-        if (tNs - m_fixT < 400'000'000LL) {
+        if (tNs - m_fixT < m_deadReckonNs) {
             if (hasAccel) {
                 const glm::dvec3 aWorld = m_q * accel - glm::dvec3(0.0, 0.0, kGravity);
                 m_pos += m_vel * dt + 0.5 * aWorld * dt * dt;
@@ -177,7 +177,7 @@ void HeadTracker::addImu(int64_t tNs, const glm::dvec3& gyro, const glm::dvec3& 
                 m_pos += m_vel * dt;
             }
         } else {
-            m_vel = glm::dvec3(0.0);
+            m_vel *= 0.98;   // поз давно нет — плавно останавливаемся, а не обрываем движение
         }
     }
 
@@ -243,8 +243,10 @@ HeadTracker::State HeadTracker::latest() const
     return predict(t);
 }
 
-void HeadTracker::addPoseFix(int64_t tNs, const glm::dquat& orientation, const glm::dvec3& position)
+void HeadTracker::addPoseFix(int64_t tNs, const glm::dquat& orientation, const glm::dvec3& position, double confidence)
 {
+    const double k = std::clamp(confidence, 0.0, 1.0);
+
     glm::dquat ours;
     if (!orientationAt(tNs, ours)) return;
 
@@ -287,14 +289,14 @@ void HeadTracker::addPoseFix(int64_t tNs, const glm::dquat& orientation, const g
             then = it->p;
         }
         const glm::dvec3 e = measured - then;
-        if (glm::length(e) > 0.5) {
+        if (glm::length(e) > 0.5 && k > 0.5) {
             m_pos += e;                 // скачок (вернулись в знакомое место после потери) — без «пролёта»
             m_vel = glm::dvec3(0.0);
             for (auto& h : m_history) h.p += e;
         } else {
-            m_pos += 0.35 * e;
-            m_vel += 2.5 * e;
-            for (auto& h : m_history) h.p += 0.35 * e;
+            m_pos += 0.35 * k * e;
+            m_vel += 2.5 * k * e;
+            for (auto& h : m_history) h.p += 0.35 * k * e;
         }
     }
     m_fixT = tNs;

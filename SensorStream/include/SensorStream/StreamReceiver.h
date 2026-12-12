@@ -105,7 +105,7 @@ private:
     void handleDepth(const uint8_t* p, size_t n);
     void handleLegacyJpeg(const uint8_t* p, size_t n);
     void handleLegacyImu(const uint8_t* p, size_t n);
-    void emitGyro(int64_t tNs, const float g[3]);
+    void emitGyro(int64_t tNs, const float g[3], const float* accel = nullptr);
 
     void queueEncoded(EncodedFrame&& f);
     std::shared_ptr<VideoFrame> acquirePoolFrame();
@@ -160,6 +160,9 @@ private:
     std::atomic<uint64_t> m_imuRx{0};
     std::atomic<uint64_t> m_audioSamplesRx{0};
     std::atomic<uint64_t> m_eyeRx{0};
+    std::atomic<uint64_t> m_depthRx{0};
+    int m_depthLogged = 0;
+    int m_depthWarned = 0;
     std::atomic<uint64_t> m_droppedDecoder{0};
     std::atomic<int64_t> m_decodeNsSum{0};
     std::atomic<int64_t> m_latencyNsSum{0};

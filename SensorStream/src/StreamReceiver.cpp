@@ -284,12 +284,15 @@ void StreamReceiver::handleVideo(const uint8_t* p, size_t n)
     queueEncoded(std::move(f));
 }
 
-void StreamReceiver::emitGyro(int64_t tNs, const float g[3])
+void StreamReceiver::emitGyro(int64_t tNs, const float g[3], const float* accel)
 {
     ImuSample s;
     s.tNs = tNs;
     std::memcpy(s.gyro, g, sizeof(s.gyro));
-    if (m_haveAccel) {
+    if (accel) {
+        std::memcpy(s.accel, accel, sizeof(s.accel));
+        s.hasAccel = true;
+    } else if (m_haveAccel) {
         std::memcpy(s.accel, m_lastAccel, sizeof(s.accel));
         s.hasAccel = true;
     }
@@ -308,10 +311,24 @@ void StreamReceiver::handleImu(const uint8_t* p, size_t n)
     if (n < kImuHeaderSize + size_t(count) * kImuRecordSize) return;
     const uint8_t* r = p + kImuHeaderSize;
 
-    // Аксель обновляем до гироскопа той же пачки, чтобы каждый gyro-сэмпл шёл с самым свежим accel
+    // Акселерометр для каждого gyro-сэмпла берём ближайший по времени: в пачке могут быть записи
+    // разного вида, и «последний» аксель мог быть позже гироскопа или прийти из прошлой пачки
+    struct AccelRec {
+        int64_t t;
+        float v[3];
+    };
+    AccelRec accels[32];
+    int nAccel = 0;
     for (uint16_t i = 0; i < count; ++i) {
         const uint8_t* e = r + size_t(i) * kImuRecordSize;
         if (static_cast<ImuKind>(e[8]) == ImuKind::Accel) {
+            if (nAccel < 32) {
+                accels[nAccel].t = rdI64(e);
+                accels[nAccel].v[0] = rdF32(e + 12);
+                accels[nAccel].v[1] = rdF32(e + 16);
+                accels[nAccel].v[2] = rdF32(e + 20);
+                ++nAccel;
+            }
             m_lastAccel[0] = rdF32(e + 12);
             m_lastAccel[1] = rdF32(e + 16);
             m_lastAccel[2] = rdF32(e + 20);
@@ -323,9 +340,20 @@ void StreamReceiver::handleImu(const uint8_t* p, size_t n)
         const int64_t t = rdI64(e);
         const float v[3] = {rdF32(e + 12), rdF32(e + 16), rdF32(e + 20)};
         switch (static_cast<ImuKind>(e[8])) {
-        case ImuKind::Gyro:
-            emitGyro(t, v);
+        case ImuKind::Gyro: {
+            const float* nearest = nullptr;
+            int64_t best = 0;
+            for (int k = 0; k < nAccel; ++k) {
+                const int64_t d = accels[k].t > t ? accels[k].t - t : t - accels[k].t;
+                if (!nearest || d < best) {
+                    best = d;
+                    nearest = accels[k].v;
+                }
+            }
+            // дальше 100 мс — аксель не относится к этому сэмплу, берём последний известный
+            emitGyro(t, v, (nearest && best <= 100'000'000LL) ? nearest : nullptr);
             break;
+        }
         case ImuKind::Mag:
             if (m_onMag) {
                 MagSample m;
@@ -490,7 +518,31 @@ void StreamReceiver::handleDepth(const uint8_t* p, size_t n)
     } else if (format == 1 && bytes >= count * 4) {
         for (size_t i = 0; i < count; ++i) d.depth[i] = rdF32(data + 4 * i);
     } else {
+        if (m_depthWarned < 5) {
+            ++m_depthWarned;
+            std::cerr << "[DEPTH] unsupported format " << int(format) << " (" << bytes << " bytes for " << count
+                      << " px) - frame dropped" << std::endl;
+        }
         return;
+    }
+    ++m_depthRx;
+    if (m_depthLogged < 5) {
+        ++m_depthLogged;
+        // первые кадры: формат, интринсики и диапазон глубины — сразу видно, доходят ли данные и в каких единицах
+        std::vector<float> valid;
+        valid.reserve(count);
+        for (float v : d.depth)
+            if (std::isfinite(v) && v > 0.05f) valid.push_back(v);
+        float mn = 0.0f, md = 0.0f, mx = 0.0f;
+        if (!valid.empty()) {
+            std::sort(valid.begin(), valid.end());
+            mn = valid.front();
+            mx = valid.back();
+            md = valid[valid.size() / 2];
+        }
+        std::cout << "[DEPTH] frame " << d.width << "x" << d.height << " format " << int(format) << ", fx=" << d.fx
+                  << " fy=" << d.fy << " cx=" << d.cx << " cy=" << d.cy << ", valid " << valid.size() << "/" << count
+                  << ", depth min " << mn << " median " << md << " max " << mx << " m" << std::endl;
     }
     m_onDepth(d);
 }

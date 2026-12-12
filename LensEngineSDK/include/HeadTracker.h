@@ -4,6 +4,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -72,7 +73,8 @@ public:
     /// Поза от внешнего трекера (LiDAR-одометрия или VIO) в его мире Z-up со своим рысканьем.
     /// Смещение рысканья между мирами фиксируется при первой позе; дальше дрейф гироскопа по рысканью
     /// плавно убирается, а позиция идёт в фильтр, который между позами интегрирует акселерометр (100 Гц).
-    void addPoseFix(int64_t tNs, const glm::dquat& orientation, const glm::dvec3& position);
+    /// confidence < 1 — поза ненадёжна (ICP не сошёлся, это предсказание по IMU): поправка слабее, скачки не применяются
+    void addPoseFix(int64_t tNs, const glm::dquat& orientation, const glm::dvec3& position, double confidence = 1.0);
 
     /// Старое имя (OpenVINS)
     void addVioPose(int64_t tNs, const glm::dquat& orientation, const glm::dvec3& position, const glm::dvec3& velocity)
@@ -80,6 +82,8 @@ public:
         (void)velocity;
         addPoseFix(tNs, orientation, position);
     }
+    /// Сколько секунд без поз от внешнего трекера продолжать интегрировать акселерометр
+    void setDeadReckonSec(double sec) { m_deadReckonNs = int64_t(std::max(0.1, sec) * 1e9); }
 
     /// Перевод точки из мира внешнего трекера в мир трекера головы (с учётом рысканья и обнуления позиции)
     glm::dvec3 fixToWorld(const glm::dvec3& p) const;
@@ -142,6 +146,7 @@ private:
     int64_t m_fixMovingUntil = 0;         // LiDAR видит поворот — гироскоп в это время не калибруем
     double m_vioYawOffset = 0.0;          // yaw(tracker) - yaw(внешний трекер), фиксируется при первой позе
     bool m_vioYawOffsetInit = false;
+    int64_t m_deadReckonNs = 1'000'000'000LL;   // окно интегрирования акселерометра без поз LiDAR/VIO
 };
 
 } // namespace LensEngine

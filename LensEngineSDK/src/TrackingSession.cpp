@@ -189,7 +189,13 @@ void TrackingSession::addDepth(int64_t phoneTimeNs, const float* depth, int widt
         m_floorZ = r.floorZ;
         m_floorValid = true;
     }
-    if (!r.ok) return;
+    if (!r.ok) {
+        // ICP не сошёлся: поза — предсказание по IMU. Отдаём её с малым весом, чтобы камера продолжала
+        // двигаться вместе с головой, а не замирала на последней удачной позе
+        const glm::dquat worldFromDevicePred = glm::normalize(r.pose.q * glm::conjugate(deviceFromCameraCV()));
+        m_head.addPoseFix(phoneTimeNs, worldFromDevicePred, r.pose.t, 0.25);
+        return;
+    }
     m_lidarRmse = r.rmse;
     m_lidarFixT = phoneTimeNs;
     if (r.revisit) {
