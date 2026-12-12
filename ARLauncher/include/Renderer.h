@@ -135,6 +135,7 @@ public:
         bool bt709 = true;
         float depthOverlay = 0.0f;                            // 0..1 — LiDAR цветом поверх видео (отладка)
         float depthMaxMeters = 5.0f;
+        glm::vec4 depthIntrinsicsNorm{1.0f, 1.0f, 0.5f, 0.5f};   // fx/w, fy/h, cx/w, cy/h карты глубины
     };
     struct DepthOverlayFrame {
         const float* depth = nullptr;   // метры, width*height; карта глубины выровнена с кадром камеры
@@ -151,6 +152,8 @@ public:
     /// Только из pre-render-pass колбэка: карта глубины LiDAR (для наложения в renderPassthrough)
     void uploadDepthOverlay(const DepthOverlayFrame& frame);
     bool hasDepthOverlay() const { return m_ptHasDepth; }
+    /// Карта глубины устарела (поток LiDAR оборвался): окклюзия и наложение выключаются до нового кадра
+    void invalidateDepthOverlay() { m_ptHasDepth = false; }
     /// Внутри render pass: полноэкранный проход с репроекцией
     void renderPassthrough(const PassthroughParams& params);
     bool hasPassthroughFrame() const { return m_ptHasFrame; }
@@ -166,8 +169,10 @@ public:
         bool castShadow = true;
     };
     struct SceneParams {
-        glm::mat3 cvFromEye{1.0f};                            // как у passthrough: луч глаза -> пиксель видео/LiDAR
+        glm::mat3 cvFromEye{1.0f};                            // как у passthrough: луч глаза -> пиксель видео
+        glm::mat3 cvFromEyeDepth{1.0f};                       // луч глаза -> кадр LiDAR (поворот на момент карты глубины)
         glm::vec4 camIntrinsicsNorm{1.0f, 1.0f, 0.5f, 0.5f};
+        glm::vec4 depthIntrinsicsNorm{1.0f, 1.0f, 0.5f, 0.5f};   // fx/w, fy/h, cx/w, cy/h карты глубины
         bool fullRange = true;
         bool bt709 = true;
         bool occlusion = true;            // реальные предметы закрывают виртуальные (нужна карта LiDAR)

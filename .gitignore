@@ -1,2 +1,7 @@
 # OpenVINS собирается локально скриптом third_party/build_openvins.sh
 third_party/openvins/
+
+# Сборки и скомпилированные шейдеры (собираются заново при каждой сборке)
+*.spv
+build/
+build_vk/

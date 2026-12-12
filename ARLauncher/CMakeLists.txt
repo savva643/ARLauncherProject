@@ -294,23 +294,19 @@ if(USE_VULKAN AND Vulkan_FOUND)
         set(VK_SHADER_OUTPUT_DIR ${CMAKE_BINARY_DIR}/shaders_vk)
         file(MAKE_DIRECTORY ${VK_SHADER_OUTPUT_DIR})
 
-        set(VK_SHADER_SPV_OUTPUTS "")
+        # Шейдеры пересобираются при каждой сборке: устаревший .spv (особенно из репозитория) ломает
+        # окклюзию и репроекцию молча, а компиляция восьми файлов занимает меньше секунды
+        set(VK_SHADER_COMMANDS "")
         foreach(SHADER ${VK_SHADER_SOURCES})
             get_filename_component(FILE_NAME ${SHADER} NAME)
             set(SPV ${VK_SHADER_OUTPUT_DIR}/${FILE_NAME}.spv)
-            add_custom_command(
-                OUTPUT ${SPV}
-                COMMAND ${GLSLANG_VALIDATOR} -V ${SHADER} -o ${SPV}
-                DEPENDS ${SHADER} ${CMAKE_CURRENT_SOURCE_DIR}/shaders_vk/scene_common.glsl
-                COMMENT "Compiling Vulkan shader ${FILE_NAME}"
-            )
-            list(APPEND VK_SHADER_SPV_OUTPUTS ${SPV})
+            list(APPEND VK_SHADER_COMMANDS COMMAND ${GLSLANG_VALIDATOR} -V ${SHADER} -o ${SPV})
         endforeach()
 
-        add_custom_target(ARLauncherVulkanShaders ALL DEPENDS ${VK_SHADER_SPV_OUTPUTS})
+        add_custom_target(ARLauncherVulkanShaders ALL ${VK_SHADER_COMMANDS} COMMENT "Compiling Vulkan shaders")
         add_dependencies(ARLauncher ARLauncherVulkanShaders)
     else()
-        message(WARNING "glslangValidator not found. Vulkan shaders will not be compiled. Install Vulkan SDK / glslang-tools.")
+        message(FATAL_ERROR "glslangValidator not found: sudo apt install glslang-tools. Без него лаунчер подхватит устаревшие .spv.")
     endif()
 endif()
 

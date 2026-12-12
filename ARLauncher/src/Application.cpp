@@ -712,21 +712,28 @@ void Application::latchFrame()
     // Видео: загрузка свежего кадра + репроекция под позу показа
     m_pt->valid = false;
     if (frame && !frame->y.empty()) {
-        // LiDAR: до видео, чтобы дескриптор глубины уже указывал на настоящую карту
+        // LiDAR: до видео, чтобы дескриптор глубины уже указывал на настоящую карту.
+        // Карта старше 250 мс уже не соответствует позе — окклюзию и наложение выключаем до нового кадра
+        std::shared_ptr<sensorstream::DepthFrame> depth;
+        bool depthFresh = false;
         if (m_depthOverlay || m_occlusion) {
-            std::shared_ptr<sensorstream::DepthFrame> depth;
             {
                 std::lock_guard<std::mutex> lock(m_depthMutex);
                 depth = m_overlayDepth;
             }
-            if (depth && !depth->depth.empty()) {
-                VulkanRenderer::DepthOverlayFrame df;
-                df.depth = depth->depth.data();
-                df.width = static_cast<uint32_t>(depth->width);
-                df.height = static_cast<uint32_t>(depth->height);
-                df.id = static_cast<uint64_t>(depth->tNs);
-                vk->uploadDepthOverlay(df);
+            if (depth && !depth->depth.empty() && depth->width > 0 && depth->height > 0 && depth->fx > 0.0f && depth->fy > 0.0f) {
+                const int64_t nowPhone = clockOk ? m_stream->clock().pcToPhone(now) : 0;
+                depthFresh = !clockOk || (nowPhone - depth->tNs) < 250'000'000LL;
+                if (depthFresh) {
+                    VulkanRenderer::DepthOverlayFrame df;
+                    df.depth = depth->depth.data();
+                    df.width = static_cast<uint32_t>(depth->width);
+                    df.height = static_cast<uint32_t>(depth->height);
+                    df.id = static_cast<uint64_t>(depth->tNs);
+                    vk->uploadDepthOverlay(df);
+                }
             }
+            if (!depthFresh) vk->invalidateDepthOverlay();
         }
 
         VulkanRenderer::PassthroughFrame pf;
@@ -758,6 +765,18 @@ void Application::latchFrame()
             // Без трекинга/репроекции — видео «приклеено» к голове
             p.cvFromEye = glm::mat3(glm::mat3_cast(m_tracking->eyeToCameraRotation()));
         }
+        // LiDAR: у карты глубины свои интринсики и свой момент времени — поворот берём на момент кадра глубины
+        p.depthIntrinsicsNorm = glm::vec4(1.0f, 1.0f, 0.5f, 0.5f);
+        glm::mat3 cvFromEyeDepth = p.cvFromEye;
+        if (depth && depthFresh) {
+            p.depthIntrinsicsNorm = glm::vec4(depth->fx / float(depth->width), depth->fy / float(depth->height),
+                                              depth->cx / float(depth->width), depth->cy / float(depth->height));
+            glm::dquat worldFromCamDepth;
+            if (eye.valid && m_tracking->cameraOrientationAt(depth->tNs, worldFromCamDepth)) {
+                cvFromEyeDepth = glm::mat3(glm::mat3_cast(glm::conjugate(worldFromCamDepth) * eye.orientation));
+            }
+        }
+
         // Камера одна (моно): обоим глазам одно и то же изображение, направленное «в бесконечность»
         m_pt->params[0] = p;
         m_pt->params[1] = p;
@@ -765,7 +784,9 @@ void Application::latchFrame()
         // 3D-объекты: те же лучи в кадр видео/LiDAR (окклюзия, тени), свет и пол
         VulkanRenderer::SceneParams sp;
         sp.cvFromEye = p.cvFromEye;
+        sp.cvFromEyeDepth = cvFromEyeDepth;
         sp.camIntrinsicsNorm = p.camIntrinsicsNorm;
+        sp.depthIntrinsicsNorm = p.depthIntrinsicsNorm;
         sp.fullRange = p.fullRange;
         sp.bt709 = p.bt709;
         sp.occlusion = m_occlusion;

@@ -7,6 +7,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtx/quaternion.hpp>
 
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -1427,6 +1428,14 @@ std::vector<char> ReadBinaryFileWithFallback(const char* filepath)
     std::cerr << "[ERROR] Unable to open SPIR-V file: " << filepath << std::endl;
     return {};
 }
+
+// Имя в SPIR-V (OpName) — признак, что шейдер собран из текущего исходника, а не остался от старой версии
+bool spirvHasName(const std::vector<char>& code, const char* name)
+{
+    const size_t n = std::strlen(name);
+    if (code.size() < n) return false;
+    return std::search(code.begin(), code.end(), name, name + n) != code.end();
+}
 } // namespace
 
 // VulkanRenderer Implementation
@@ -2096,6 +2105,10 @@ bool VulkanRenderer::createGraphicsPipeline()
     auto fragCode = ReadBinaryFileWithFallback("mesh.frag.spv");
     if (vertCode.empty() || fragCode.empty()) {
         return false;
+    }
+    if (!spirvHasName(fragCode, "texDepth")) {
+        std::cerr << "[SHADERS] mesh.frag.spv is stale (no depth sampler): rebuild with glslangValidator - LiDAR occlusion will not work"
+                  << std::endl;
     }
 
     VkShaderModule vertShaderModule = createShaderModule(reinterpret_cast<const uint32_t*>(vertCode.data()), vertCode.size());
@@ -3773,7 +3786,7 @@ bool VulkanRenderer::createPassthroughPipeline()
     VkPushConstantRange push{};
     push.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     push.offset = 0;
-    push.size = sizeof(glm::mat4) + 3 * sizeof(glm::vec4);
+    push.size = sizeof(glm::mat4) + 4 * sizeof(glm::vec4);
     VkPipelineLayoutCreateInfo plInfo{};
     plInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plInfo.setLayoutCount = 1;
@@ -3785,6 +3798,9 @@ bool VulkanRenderer::createPassthroughPipeline()
     auto vertCode = ReadBinaryFileWithFallback("passthrough.vert.spv");
     auto fragCode = ReadBinaryFileWithFallback("passthrough.frag.spv");
     if (vertCode.empty() || fragCode.empty()) return false;
+    if (!spirvHasName(fragCode, "texDepth")) {
+        std::cerr << "[SHADERS] passthrough.frag.spv is stale (no depth sampler): rebuild with glslangValidator" << std::endl;
+    }
     VkShaderModule vert = createShaderModule(reinterpret_cast<const uint32_t*>(vertCode.data()), vertCode.size());
     VkShaderModule frag = createShaderModule(reinterpret_cast<const uint32_t*>(fragCode.data()), fragCode.size());
     if (vert == VK_NULL_HANDLE || frag == VK_NULL_HANDLE) {
@@ -3995,9 +4011,11 @@ void VulkanRenderer::renderPassthrough(const PassthroughParams& params)
         glm::vec4 cam;
         glm::vec4 eye;
         glm::vec4 depth;
+        glm::vec4 camDepth;
     } pc;
     pc.cvFromEye = glm::mat4(params.cvFromEye);
     pc.cam = params.camIntrinsicsNorm;
+    pc.camDepth = params.depthIntrinsicsNorm;
     const float flags = (params.fullRange ? 1.0f : 0.0f) + (params.bt709 ? 2.0f : 0.0f);
     pc.eye = glm::vec4(params.eyeTanHalfFov.x, params.eyeTanHalfFov.y, params.opacity, flags);
     pc.depth = glm::vec4(m_ptHasDepth ? params.depthOverlay : 0.0f, std::max(0.5f, params.depthMaxMeters), 0.0f, 0.0f);
@@ -4074,6 +4092,8 @@ void VulkanRenderer::uploadDepthHalf(const uint16_t* half, uint32_t width, uint3
     b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = m_ptDepth.image;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    // кадр мог ещё читать текстуру в шейдере — дожидаемся чтения перед перезаписью
+    b.srcAccessMask = m_ptDepthLayoutReady ? VK_ACCESS_SHADER_READ_BIT : 0;
     b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd,
                          m_ptDepthLayoutReady ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -4161,8 +4181,10 @@ namespace {
 struct SceneUbo {
     glm::mat4 proj;
     glm::mat4 cvFromEye;
+    glm::mat4 cvFromEyeDepth;
     glm::mat4 worldFromEye;
     glm::vec4 cam;
+    glm::vec4 camDepth;
     glm::vec4 lightDir;      // оси глаза; w = 1
     glm::vec4 lightColor;    // w = сила тени
     glm::vec4 sh[9];
@@ -4361,10 +4383,12 @@ void VulkanRenderer::writeSceneUbo()
     SceneUbo u{};
     u.proj = m_projectionMatrix;
     u.cvFromEye = glm::mat4(sp.cvFromEye);
+    u.cvFromEyeDepth = glm::mat4(sp.cvFromEyeDepth);
     // Поворот вида одинаков для обоих глаз (стерео — только сдвиг)
     const glm::mat3 eyeFromWorld = glm::mat3(m_viewMatrix);
     u.worldFromEye = glm::mat4(glm::transpose(eyeFromWorld));
     u.cam = sp.camIntrinsicsNorm;
+    u.camDepth = sp.depthIntrinsicsNorm;
     u.lightDir = glm::vec4(glm::normalize(eyeFromWorld * glm::normalize(sp.lightDirWorld)), 1.0f);
     u.lightColor = glm::vec4(sp.lightColor, sp.shadowStrength);
     bool shValid = false;
