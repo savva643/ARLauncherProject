@@ -32,6 +32,15 @@ bool cameraUv(vec3 dirEye, out vec2 uv, out vec3 c) {
     return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
 }
 
+// Луч глаза -> координаты в карте глубины LiDAR: свои интринсики и поворот на момент кадра глубины
+bool depthUv(vec3 dirEye, out vec2 uv, out vec3 c) {
+    c = mat3(f.cvFromEyeDepth) * dirEye;
+    uv = vec2(0.0);
+    if (c.z <= 1e-4) return false;
+    uv = vec2(f.camDepth.x * c.x / c.z + f.camDepth.z, f.camDepth.y * c.y / c.z + f.camDepth.w);
+    return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+}
+
 vec3 videoRgb(vec2 uv) {
     float y = texture(texY, uv).r;
     vec2 cbcr = texture(texUV, uv).rg - vec2(0.5);
@@ -71,7 +80,7 @@ void main() {
     if ((flags & 3) == 3) {
         vec2 uv;
         vec3 c;
-        if (cameraUv(vPosEye, uv, c)) {
+        if (depthUv(vPosEye, uv, c)) {
             float d = texture(texDepth, uv).r;
             if (d > 0.05) {
                 float realRange = d * length(c) / c.z;   // глубина по оси -> расстояние вдоль луча

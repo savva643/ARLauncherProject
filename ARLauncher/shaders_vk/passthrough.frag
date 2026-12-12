@@ -18,6 +18,7 @@ layout(push_constant) uniform Push {
     vec4 cam;           // fx/w, fy/h, cx/w, cy/h
     vec4 eye;           // tan(halfFovX), tan(halfFovY), opacity, flags (1 = full range, 2 = BT.709)
     vec4 depth;         // x = непрозрачность наложения LiDAR (0 = выкл), y = дальность шкалы, м
+    vec4 camDepth;      // fx/w, fy/h, cx/w, cy/h карты глубины
 } pc;
 
 // Turbo colormap (Google, полиномиальная аппроксимация): близко — красный, далеко — синий
@@ -76,9 +77,14 @@ void main() {
     rgb = clamp(rgb, 0.0, 1.0);
 
     if (pc.depth.x > 0.0) {
-        float d = texture(texDepth, uv).r;
-        if (d > 0.05) {
-            rgb = mix(rgb, turbo(1.0 - d / pc.depth.y), pc.depth.x);
+        // Карта глубины проецируется своими интринсиками, а не интринсиками видео
+        vec2 uvd = vec2(pc.camDepth.x * c.x / c.z + pc.camDepth.z,
+                        pc.camDepth.y * c.y / c.z + pc.camDepth.w);
+        if (all(greaterThanEqual(uvd, vec2(0.0))) && all(lessThanEqual(uvd, vec2(1.0)))) {
+            float d = texture(texDepth, uvd).r;
+            if (d > 0.05) {
+                rgb = mix(rgb, turbo(1.0 - d / pc.depth.y), pc.depth.x);
+            }
         }
     }
     outColor = vec4(rgb * fade * pc.eye.z, 1.0);
