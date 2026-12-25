@@ -885,6 +885,11 @@ void Application::pollRecordCommands()
                 m_recordStage = -1;
                 std::cout << "[REC] recording started: " << path << (withDepth ? " (with depth maps)" : " (without depth maps)")
                           << std::endl;
+                // Писать можно только то, что приходит от iPhone: без подключения в записи будут одни снимки состояния
+                if (!m_stream || !m_stream->stats().clientConnected) {
+                    std::cout << "[REC] ВНИМАНИЕ: телефон не подключён — датчики писаться не будут. "
+                                 "Подключите iPhone в ARStreamer (Wi-Fi: порт 9000, USB-модем: порт 9001)" << std::endl;
+                }
             } else {
                 m_recordPath.clear();
             }
@@ -1074,6 +1079,9 @@ void Application::updateHud()
             if (have) {
                 std::snprintf(line, sizeof(line), "⏺ ЭТАП %d: %s | ждём: %s | LiDAR: вправо %.1f, вперёд %.1f, вверх %.1f см",
                               m_recordStage, m_stageText.c_str(), m_stageExpect.c_str(), right, forward, up);
+            } else if (!m_stream->stats().clientConnected) {
+                std::snprintf(line, sizeof(line), "⏺ ЭТАП %d: %s | ТЕЛЕФОН НЕ ПОДКЛЮЧЁН — датчики не пишутся",
+                              m_recordStage, m_stageText.c_str());
             } else {
                 std::snprintf(line, sizeof(line), "⏺ ЭТАП %d: %s | ждём: %s | LiDAR: позиции нет",
                               m_recordStage, m_stageText.c_str(), m_stageExpect.c_str());

@@ -409,7 +409,8 @@ def analyze(rec, stages, name=""):
         span = (st[-1][0] - st[0][0]) * 1e-9
         conn = [s for s in st if s[2]]
         if not conn:
-            out.append("Телефон: во время записи не был подключён.")
+            out.append("Телефон: во время записи не был подключён — датчиков в записи нет, такой записи не хватает.")
+            result["summary"]["stream"] = {"connected_s": 0.0, "problems": ["телефон не подключён"]}
         else:
             lost = (len(st) - len(conn)) * 0.5
             out.append(f"Телефон: подключён {len(conn) * 0.5:.0f} с из {span:.0f} с"

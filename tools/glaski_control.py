@@ -389,7 +389,8 @@ def run_gui():
         rec_state["path"] = str(d / f"rec-{time.strftime('%Y%m%d-%H%M%S')}.bin")
         rec_state["stage"] = 0
         rec_push()
-        lines.put((f"[Запись] начата: {rec_state['path']}\n", "cmd"))
+        lines.put((f"[Запись] начата: {rec_state['path']}. Пишется то, что приходит от iPhone: без подключённого "
+                   "телефона в записи будут только снимки состояния.\n", "cmd"))
 
     def rec_next():
         if not rec_state["path"]:
