@@ -475,6 +475,7 @@ bool Application::initializeSensorStream()
     m_depthRunning = true;
     m_depthThread = std::thread(&Application::depthWorker, this);
     m_stream->setDepthCallback([this](const sensorstream::DepthFrame& d) {
+        ++m_depthCount;
         if (m_recorder && d.depth.size() == size_t(d.width) * size_t(d.height)) {
             m_recorder->writeDepth(d.tNs, d.width, d.height, d.fx, d.fy, d.cx, d.cy, d.depth.data());
         }
@@ -895,6 +896,52 @@ void Application::pollRecordCommands()
         m_stageText = text;
         m_stageExpect = expect;
         recordMarker(stage);
+    }
+
+    // Снимок состояния раз в полсекунды: подключение телефона, видео, IMU, глубина, режим трекинга
+    if (m_recorder && m_recorder->active() && now - m_statePoll >= std::chrono::milliseconds(500)) {
+        const bool first = m_statePoll.time_since_epoch().count() == 0;
+        const double dt = first ? 0.5 : std::chrono::duration<double>(now - m_statePoll).count();
+        m_statePoll = now;
+        StreamStateSnapshot s;
+        s.pcNs = sensorstream::pcNowNs();
+        if (m_stream) {
+            const auto ss = m_stream->stats();
+            s.connected = ss.clientConnected;
+            s.protocolV2 = ss.protocolV2;
+            s.clockValid = m_stream->clock().valid();
+            s.phoneNs = s.clockValid ? m_stream->clock().pcToPhone(s.pcNs) : 0;
+            s.clockOffsetMs = ss.clockOffsetMs;
+            s.imuHz = ss.imuRateHz;
+            s.videoFpsReceived = ss.videoFpsReceived;
+            s.videoFpsDecoded = ss.videoFpsDecoded;
+            s.megabits = ss.megabitsPerSecond;
+            s.captureToDecodedMs = ss.captureToDecodedMsAvg;
+            const auto frame = m_stream->latestVideoFrame();
+            if (frame) {
+                s.videoW = uint32_t(frame->width);
+                s.videoH = uint32_t(frame->height);
+            }
+        }
+        const uint64_t count = m_depthCount.load();
+        if (dt > 0.05) m_depthFps = double(count - m_depthCountLast) / dt;
+        m_depthCountLast = count;
+        s.depthW = uint16_t(m_depthW.load());
+        s.depthH = uint16_t(m_depthH.load());
+        s.depthFps = float(m_depthFps);
+        if (m_tracking) {
+            const auto st = m_tracking->status();
+            s.mountRollDeg = st.mountRollDeg;
+            s.lidarTracking = st.lidarTracking;
+            s.lidarRmseMm = float(st.lidarRmseMm);
+            s.lidarInlier = float(st.lidarInlierRatio);
+            s.keyframes = st.lidarKeyframes;
+            s.mode = st.mode;
+        }
+        s.occlusion = m_occlusion;
+        s.reprojection = m_reprojection;
+        s.prediction = m_prediction;
+        m_recorder->writeState(s);
     }
 }
 

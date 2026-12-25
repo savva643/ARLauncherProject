@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 MAGIC = b"GLSKREC1"
-T_IMU, T_DEPTH, T_POSE, T_MARKER, T_META = 1, 2, 3, 4, 5
+T_IMU, T_DEPTH, T_POSE, T_MARKER, T_META, T_STATE = 1, 2, 3, 4, 5, 6
 G = 9.80665
 
 # Оси камеры iPhone (OpenCV: x вправо, y вниз, z вперёд) в осях устройства CoreMotion
@@ -136,7 +136,7 @@ def depth_stats(data, w, h):
 
 
 def parse(path):
-    rec = {"imu": [], "poses": [], "markers": [], "depth": [], "meta": []}
+    rec = {"imu": [], "poses": [], "markers": [], "depth": [], "state": [], "meta": []}
     with open(path, "rb") as f:
         if f.read(8) != MAGIC:
             raise ValueError("это не файл записи GlaskiOS")
@@ -161,6 +161,9 @@ def parse(path):
                 t, w, h, fx, fy, cx, cy = struct.unpack("<qHH4f", data[:28])
                 valid, mn, md, mx = depth_stats(data, w, h) if size >= 28 + w * h * 2 else (0, 0.0, 0.0, 0.0)
                 rec["depth"].append((t, w, h, fx, fy, cx, cy, valid, mn, md, mx))
+            elif kind == T_STATE and size >= 106:
+                v = struct.unpack("<qq8B6d2I2HfiffiH", data[:106])
+                rec["state"].append(v + (data[106:106 + v[25]].decode("utf-8", "replace"),))   # 25 — длина строки режима
             elif kind == T_META:
                 rec["meta"].append(data.decode("utf-8", "replace"))
     rec["imu"].sort(key=lambda s: s[0])
@@ -400,6 +403,39 @@ def analyze(rec, stages, name=""):
     if not any(p[1] for p in rec["poses"]):
         out.append("ВНИМАНИЕ: ни одной позы с позицией — трекинг остался 3DoF, камера в пространстве не двигалась.")
 
+    # Состояние потока: подключение телефона, видео, IMU, глубина, режим трекинга
+    st = rec["state"]
+    if st:
+        span = (st[-1][0] - st[0][0]) * 1e-9
+        conn = [s for s in st if s[2]]
+        if not conn:
+            out.append("Телефон: во время записи не был подключён.")
+        else:
+            lost = (len(st) - len(conn)) * 0.5
+            out.append(f"Телефон: подключён {len(conn) * 0.5:.0f} с из {span:.0f} с"
+                       + (f", обрывы связи {lost:.0f} с" if lost >= 1 else ""))
+            n = len(conn)
+            avg = lambda i: sum(s[i] for s in conn) / n
+            # поля снимка: 0 pc, 1 phone, 2..8 флаги (9 — резерв), 10 часы, 11 IMU, 12/13 видео, 14 Мбит, 15 задержка,
+            # 16/17 размер видео, 18/19 размер глубины, 20 частота глубины, 21 крепление, 22 rmse, 23 inliers, 24 ключевые кадры, 26 режим
+            out.append(f"Видео {conn[-1][16]}x{conn[-1][17]} {avg(13):.0f} к/с, IMU {avg(11):.0f} Гц, "
+                       f"глубина {conn[-1][18]}x{conn[-1][19]} {avg(20):.0f} к/с, смещение часов {avg(10):.1f} мс, "
+                       f"крепление {conn[-1][21]}°, режим «{conn[-1][26]}»")
+            problems = []
+            if avg(20) < 1.0:
+                problems.append("глубина от телефона не приходила")
+            if avg(11) < 50:
+                problems.append(f"IMU всего {avg(11):.0f} Гц")
+            if not all(s[4] for s in conn):
+                problems.append("часы телефона не синхронизированы")
+            if problems:
+                out.append("  Проблемы потока: " + "; ".join(problems))
+            result["summary"]["stream"] = {
+                "connected_s": len(conn) * 0.5, "span_s": span, "video": [conn[-1][16], conn[-1][17]],
+                "video_fps": avg(13), "imu_hz": avg(11), "depth": [conn[-1][18], conn[-1][19]],
+                "depth_fps": avg(20), "clock_offset_ms": avg(10), "mount_roll_deg": conn[-1][21],
+                "mode": conn[-1][26], "problems": problems}
+
     snaps = imu_snapshots(rec)
     total = {"frames": 0, "ok": 0.0, "six": 0.0}
     exp_sum = {"right": 0.0, "forward": 0.0, "up": 0.0}
@@ -537,7 +573,14 @@ def export_json(path, out_path):
         "imu": [[s[0], _r(s[1]), _r(s[2]), _r(s[3]), _r(s[4]), _r(s[5]), _r(s[6])] for s in rec["imu"]],
         "depth": [[d[0], d[1], d[2], _r(d[3], 2), _r(d[4], 2), _r(d[5], 2), _r(d[6], 2), d[7], _r(d[8], 3), _r(d[9], 3), _r(d[10], 3)]
                  for d in rec["depth"]],
+        "state": [[s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], _r(s[10], 2), _r(s[11], 1), _r(s[12], 1),
+                   _r(s[13], 1), _r(s[14], 2), _r(s[15], 1), s[16], s[17], s[18], s[19], _r(s[20], 1), s[21],
+                   _r(s[22], 2), _r(s[23], 4), s[24], s[26]] for s in rec["state"]],
         "columns": {
+            "state": ["pc_ns", "phone_ns", "connected", "protocol_v2", "clock_ok", "lidar_tracking", "occlusion",
+                      "reprojection", "prediction", "clock_offset_ms", "imu_hz", "video_fps_rx", "video_fps_dec",
+                      "megabits", "capture_to_decoded_ms", "video_w", "video_h", "depth_w", "depth_h", "depth_fps",
+                      "mount_roll_deg", "lidar_rmse_mm", "lidar_inlier_ratio", "keyframes", "mode"],
             "poses": ["t_ns", "six_dof", "lidar_ok", "rmse_mm", "inlier_ratio", "valid_points", "x", "y", "z", "qw", "qx", "qy", "qz"],
             "imu": ["t_ns", "gx", "gy", "gz", "ax", "ay", "az"],
             "depth": ["t_ns", "w", "h", "fx", "fy", "cx", "cy", "valid_points", "min_m", "median_m", "max_m"],

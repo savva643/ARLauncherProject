@@ -133,3 +133,32 @@ void SensorRecorder::writeMeta(const std::string& text)
 {
     write(Meta, text.data(), text.size());
 }
+
+void SensorRecorder::writeState(const StreamStateSnapshot& s)
+{
+    std::vector<uint8_t> b;
+    b.reserve(128 + s.mode.size());
+    put(b, s.pcNs);
+    put(b, s.phoneNs);
+    const uint8_t flags[8] = {uint8_t(s.connected), uint8_t(s.protocolV2), uint8_t(s.clockValid), uint8_t(s.lidarTracking),
+                              uint8_t(s.occlusion), uint8_t(s.reprojection), uint8_t(s.prediction), 0};
+    b.insert(b.end(), flags, flags + 8);
+    put(b, s.clockOffsetMs);
+    put(b, s.imuHz);
+    put(b, s.videoFpsReceived);
+    put(b, s.videoFpsDecoded);
+    put(b, s.megabits);
+    put(b, s.captureToDecodedMs);
+    put(b, s.videoW);
+    put(b, s.videoH);
+    put(b, s.depthW);
+    put(b, s.depthH);
+    put(b, s.depthFps);
+    put(b, s.mountRollDeg);
+    put(b, s.lidarRmseMm);
+    put(b, s.lidarInlier);
+    put(b, s.keyframes);
+    put(b, uint16_t(s.mode.size()));
+    b.insert(b.end(), s.mode.begin(), s.mode.end());
+    write(State, b.data(), b.size());
+}

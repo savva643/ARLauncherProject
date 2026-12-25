@@ -276,6 +276,10 @@ private:
     int m_mountSetting = -1;          // M: -1 авто, 0/90/180/270
     std::atomic<int> m_depthW{0};
     std::atomic<int> m_depthH{0};
+    std::atomic<uint64_t> m_depthCount{0};   // кадров глубины всего (для частоты в записи)
+    uint64_t m_depthCountLast = 0;
+    double m_depthFps = 0.0;
+    std::chrono::steady_clock::time_point m_statePoll{};
 
     // Панель статуса (живые данные потока и трекинга)
     std::shared_ptr<Text> m_cameraText;

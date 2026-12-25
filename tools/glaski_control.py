@@ -369,7 +369,9 @@ def run_gui():
     notebook.add(rec_tab, text="Запись")
     rec_state = {"path": "", "stage": 0, "last": ""}
     rec_title = tk.StringVar(value="Запись не запущена")
-    rec_hint = tk.StringVar(value="Запустите лаунчер (кнопка «Запустить») — команды записи читает он.")
+    rec_hint = tk.StringVar(value="Запустите лаунчер (кнопка «Запустить») — команды записи читает он. "
+                                   "Состояние телефона: журнал справа ([SensorStream], [DEPTH], [lidar]) и строка iPhone "
+                                   "на экране лаунчера. В запись оно тоже попадает.")
     rec_path = tk.StringVar(value="")
 
     def rec_push():
