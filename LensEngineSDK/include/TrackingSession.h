@@ -63,6 +63,8 @@ public:
         bool lidarTracking = false;    // поза по LiDAR есть и свежая
         int lidarKeyframes = 0;
         double lidarRmseMm = 0.0;
+        double lidarInlierRatio = 0.0;   // доля точек, совпавших с ключевым кадром
+        int lidarValidPoints = 0;        // точек с нормалями в последнем кадре глубины
         bool hasFloor = false;
         double floorY = -1.5;          // высота пола в мире рендера (Y вверх), м
         std::string worldMap;          // "нет", "ищу знакомое место…", "загружена"
@@ -193,6 +195,8 @@ private:
     int64_t m_lastDepthT = 0;
     std::atomic<int> m_lidarKeyframes{0};
     std::atomic<double> m_lidarRmse{0.0};
+    std::atomic<double> m_lidarInlier{0.0};
+    std::atomic<int> m_lidarValid{0};
     std::atomic<bool> m_floorValid{false};
     std::atomic<double> m_floorZ{0.0};       // мир LiDAR-одометрии
     std::atomic<bool> m_mountAuto{true};

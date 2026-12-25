@@ -15,6 +15,8 @@
 #include <glm/glm.hpp>
 #include <glm/gtx/quaternion.hpp>
 
+#include "SensorRecorder.h"
+
 // Forward declarations
 struct GLFWwindow;
 
@@ -282,6 +284,22 @@ private:
     std::shared_ptr<Text> m_connectionText;
     std::chrono::steady_clock::time_point m_hudUpdate{};
     void updateHud();
+
+    // Запись датчиков для проверки «по линейке»: управление из Python-панели через файл команд
+    // (record=<путь> — начать/остановить, stage=<N> — метка этапа, text=…, expect=… — подсказка на экране)
+    std::unique_ptr<SensorRecorder> m_recorder;
+    std::string m_cmdPath;
+    std::string m_recordPath;
+    std::string m_stageText;
+    std::string m_stageExpect;
+    int m_recordStage = -1;
+    std::chrono::steady_clock::time_point m_cmdPoll{};
+    bool m_stageStartValid = false;
+    glm::dvec3 m_stageStartPos{0.0};
+    glm::dquat m_stageStartQuat{1, 0, 0, 0};
+    std::shared_ptr<Text> m_recordText;
+    void pollRecordCommands();
+    void recordMarker(int stage);
     std::atomic<bool> m_depthRunning{false};
 };
 

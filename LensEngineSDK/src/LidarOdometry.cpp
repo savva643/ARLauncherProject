@@ -393,6 +393,7 @@ LidarOdometry::Result LidarOdometry::process(int64_t tNs, const float* depth, in
 
     Frame cur;
     buildFrame(depth, width, height, fx, fy, cx, cy, cur);
+    out.validPoints = cur.valid;
 
     if (!m_havePose) {
         if (cur.valid < m_cfg.minValidInit) {

@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -91,6 +92,8 @@ Application::Application()
 Application::~Application()
 {
     shutdown();
+    if (m_recorder) m_recorder->stop();
+    if (!m_cmdPath.empty()) std::remove(m_cmdPath.c_str());
 }
 
 bool Application::initialize(int argc, char* argv[])
@@ -391,6 +394,13 @@ bool Application::initializeUI()
     connectionText->setPosition(glm::vec2(20.0f, 170.0f));
     connectionText->setStyle(std::make_shared<Style>(Style::createARTextStyle()));
     m_uiRenderer->addElement(connectionText);
+
+    // Строка записи датчиков (этап, что делать, что ждём и что намерил LiDAR)
+    auto recordText = std::make_shared<Text>("");
+    m_recordText = recordText;
+    recordText->setPosition(glm::vec2(20.0f, 260.0f));
+    recordText->setStyle(std::make_shared<Style>(Style::createARTextStyle()));
+    m_uiRenderer->addElement(recordText);
     
     // Кнопка подключения
     auto connectButton = std::make_shared<Button>("🔌 Connect iPhone");
@@ -433,11 +443,18 @@ bool Application::initializeSensorStream()
 {
     m_stream = std::make_unique<sensorstream::StreamReceiver>();
 
+    // Запись датчиков: команды приходят из Python-панели файлом; команды прошлой сессии не применяем
+    m_recorder = std::make_unique<SensorRecorder>();
+    if (const char* p = std::getenv("ARL_CMD_FILE")) m_cmdPath = p;
+    else if (const char* home = std::getenv("HOME")) m_cmdPath = std::string(home) + "/.local/share/glaski/cmd";
+    if (!m_cmdPath.empty()) std::remove(m_cmdPath.c_str());
+
     m_stream->setImuCallback([this](const sensorstream::ImuSample& s) {
         m_tracking->addImu(s.tNs,
                            glm::dvec3(s.gyro[0], s.gyro[1], s.gyro[2]),
                            glm::dvec3(s.accel[0], s.accel[1], s.accel[2]),
                            s.hasAccel);
+        if (m_recorder) m_recorder->writeImu(s.tNs, s.gyro, s.accel, s.hasAccel);
     });
 
     // Кадры для VIO (поток декодера; VIO сам берёт только самый свежий)
@@ -458,6 +475,9 @@ bool Application::initializeSensorStream()
     m_depthRunning = true;
     m_depthThread = std::thread(&Application::depthWorker, this);
     m_stream->setDepthCallback([this](const sensorstream::DepthFrame& d) {
+        if (m_recorder && d.depth.size() == size_t(d.width) * size_t(d.height)) {
+            m_recorder->writeDepth(d.tNs, d.width, d.height, d.fx, d.fy, d.cx, d.cy, d.depth.data());
+        }
         auto copy = std::make_shared<sensorstream::DepthFrame>(d);
         m_depthW = d.width;
         m_depthH = d.height;
@@ -637,6 +657,15 @@ void Application::depthWorker()
         if (!d || !m_tracking) continue;
         // Позиция по LiDAR (ICP по карте комнаты) + коррекция дрейфа гироскопа + пол
         m_tracking->addDepth(d->tNs, d->depth.data(), d->width, d->height, d->fx, d->fy, d->cx, d->cy);
+        if (m_recorder && m_recorder->active() && m_tracking) {
+            // Что трекер решил по этому кадру: поза и качество совмещения
+            const auto eye = m_tracking->predictEye(d->tNs);
+            const auto st = m_tracking->status();
+            const double p[3] = {eye.position.x, eye.position.y, eye.position.z};
+            const double q[4] = {eye.orientation.w, eye.orientation.x, eye.orientation.y, eye.orientation.z};
+            m_recorder->writePose(d->tNs, eye.valid && eye.sixDof, st.lidarTracking, float(st.lidarRmseMm),
+                                  float(st.lidarInlierRatio), st.lidarValidPoints, p, q);
+        }
     }
 }
 
@@ -825,8 +854,72 @@ void Application::latchFrame()
 #endif
 }
 
+void Application::pollRecordCommands()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_cmdPoll < std::chrono::milliseconds(100)) return;
+    m_cmdPoll = now;
+    std::ifstream in(m_cmdPath);
+    if (!in) return;
+
+    std::string path, text, expect, line;
+    int stage = -1;
+    while (std::getline(in, line)) {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::string value = line.substr(eq + 1);
+        if (key == "record") path = value;
+        else if (key == "stage") stage = std::atoi(value.c_str());
+        else if (key == "text") text = value;
+        else if (key == "expect") expect = value;
+    }
+
+    if (path != m_recordPath) {
+        if (m_recorder && m_recorder->active()) m_recorder->stop();
+        m_recordPath = path;
+        if (!path.empty()) {
+            const bool withDepth = envFlagDefault("ARL_RECORD_DEPTH", true);
+            if (m_recorder->start(path, withDepth)) {
+                m_recordStage = -1;
+                std::cout << "[REC] recording started: " << path << (withDepth ? " (with depth maps)" : " (without depth maps)")
+                          << std::endl;
+            } else {
+                m_recordPath.clear();
+            }
+        } else {
+            std::cout << "[REC] recording stopped" << std::endl;
+        }
+    }
+    if (stage >= 0 && stage != m_recordStage && m_recorder && m_recorder->active()) {
+        m_stageText = text;
+        m_stageExpect = expect;
+        recordMarker(stage);
+    }
+}
+
+void Application::recordMarker(int stage)
+{
+    const int64_t pcNs = sensorstream::pcNowNs();
+    const bool clockOk = m_stream && m_stream->clock().valid();
+    const int64_t phoneNs = clockOk ? m_stream->clock().pcToPhone(pcNs) : 0;
+    m_recordStage = stage;
+    if (m_recorder && m_recorder->active()) m_recorder->writeMarker(phoneNs, pcNs, stage);
+    m_stageStartValid = false;
+    if (m_tracking) {
+        const auto eye = m_tracking->predictEye(phoneNs);
+        if (eye.valid) {
+            m_stageStartPos = eye.position;
+            m_stageStartQuat = eye.orientation;
+            m_stageStartValid = true;
+        }
+    }
+    std::cout << "[REC] stage " << stage << ": " << m_stageText << " (expect " << m_stageExpect << ")" << std::endl;
+}
+
 void Application::update(float deltaTime)
 {
+    pollRecordCommands();
     if (m_scene) {
         m_scene->update(deltaTime);
         if (m_tracking) {
@@ -913,6 +1006,36 @@ void Application::updateHud()
     }
     const std::string ret = returnStatusText();
     m_connectionText->setText(ret.empty() ? std::string(buf) : std::string(buf) + " | " + ret);
+
+    if (m_recordText) {
+        if (m_recorder && m_recorder->active()) {
+            // Сдвиг с начала этапа в осях камеры: вправо / вперёд / вверх
+            bool have = false;
+            double right = 0.0, forward = 0.0, up = 0.0;
+            if (m_tracking && m_stageStartValid) {
+                const int64_t phoneNow = m_stream->clock().valid() ? m_stream->clock().pcToPhone(sensorstream::pcNowNs()) : 0;
+                const auto eye = m_tracking->predictEye(phoneNow);
+                if (eye.valid && eye.sixDof) {
+                    const glm::dvec3 d = glm::conjugate(m_stageStartQuat) * (eye.position - m_stageStartPos);
+                    right = d.x * 100.0;
+                    up = d.y * 100.0;
+                    forward = -d.z * 100.0;
+                    have = true;
+                }
+            }
+            char line[640];
+            if (have) {
+                std::snprintf(line, sizeof(line), "⏺ ЭТАП %d: %s | ждём: %s | LiDAR: вправо %.1f, вперёд %.1f, вверх %.1f см",
+                              m_recordStage, m_stageText.c_str(), m_stageExpect.c_str(), right, forward, up);
+            } else {
+                std::snprintf(line, sizeof(line), "⏺ ЭТАП %d: %s | ждём: %s | LiDAR: позиции нет",
+                              m_recordStage, m_stageText.c_str(), m_stageExpect.c_str());
+            }
+            m_recordText->setText(line);
+        } else {
+            m_recordText->setText("");
+        }
+    }
 }
 
 void Application::updateSplash()

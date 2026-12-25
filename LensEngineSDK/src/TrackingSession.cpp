@@ -185,6 +185,8 @@ void TrackingSession::addDepth(int64_t phoneTimeNs, const float* depth, int widt
     const LidarOdometry::Result r = m_lidar.process(phoneTimeNs, depth, width, height, fx, fy, cx, cy, imuWorldFromCam,
                                                     haveDelta ? &imuDelta : nullptr);
     m_lidarKeyframes = r.keyframes;
+    m_lidarInlier = r.inlierRatio;
+    m_lidarValid = r.validPoints;
     if (r.hasFloor) {
         m_floorZ = r.floorZ;
         m_floorValid = true;
@@ -541,6 +543,8 @@ TrackingSession::TrackingStatus TrackingSession::status() const
     st.lidarTracking = m_lidarFixT.load() != 0 && m_lastImuT.load() - m_lidarFixT.load() < 500'000'000LL;
     st.lidarKeyframes = m_lidarKeyframes.load();
     st.lidarRmseMm = m_lidarRmse.load() * 1000.0;
+    st.lidarInlierRatio = m_lidarInlier.load();
+    st.lidarValidPoints = m_lidarValid.load();
     if (m_floorValid.load() && m_head.hasFixFrame()) {
         // Z-up мир LiDAR -> мир трекера -> Y-up мир рендера
         st.hasFloor = true;

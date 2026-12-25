@@ -140,6 +140,7 @@ set(ARLAUNCHER_SOURCES
     src/FontRenderer.cpp
     src/LiDARVisualizer.cpp
     src/AudioEngine.cpp
+    src/SensorRecorder.cpp
     src/ApplicationSpatial.cpp
     src/ApplicationReturn.cpp
     ui/UIRenderer.cpp

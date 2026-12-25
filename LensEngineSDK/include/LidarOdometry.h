@@ -55,6 +55,7 @@ public:
         int64_t tNs = 0;
         double rmse = 0.0;
         double inlierRatio = 0.0;
+        int validPoints = 0;         // точек с нормалями в кадре
         bool degenerate = false;    // геометрии мало (одна стена): смещение вдоль неё — по предсказанию
         bool newKeyframe = false;
         bool revisit = false;       // совместились со старым ключевым кадром (дрейф сброшен)
