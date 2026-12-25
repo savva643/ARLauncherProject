@@ -163,6 +163,7 @@ private:
     std::atomic<uint64_t> m_depthRx{0};
     int m_depthLogged = 0;
     int m_depthWarned = 0;
+    int64_t m_depthStatT = 0;
     std::atomic<uint64_t> m_droppedDecoder{0};
     std::atomic<int64_t> m_decodeNsSum{0};
     std::atomic<int64_t> m_latencyNsSum{0};

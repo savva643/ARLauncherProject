@@ -526,6 +526,27 @@ void StreamReceiver::handleDepth(const uint8_t* p, size_t n)
         return;
     }
     ++m_depthRx;
+    // Раз в 2 с — сводка: сколько в карте ненулевых точек и сколько дальше 15 см, диапазон. Пустая карта
+    // (камера смотрит в стол вплотную или глубина не доходит) видна сразу, без гадания по симптомам
+    {
+        const int64_t now = pcNowNs();
+        if (now - m_depthStatT > 2'000'000'000LL) {
+            m_depthStatT = now;
+            size_t nonzero = 0, far = 0;
+            float mn = 1e9f, mx = 0.0f;
+            for (float v : d.depth) {
+                if (!std::isfinite(v) || v <= 0.0f) continue;
+                ++nonzero;
+                mn = std::min(mn, v);
+                mx = std::max(mx, v);
+                if (v > 0.15f) ++far;
+            }
+            std::cout << "[DEPTH] " << d.width << "x" << d.height << ": nonzero " << nonzero << "/" << count
+                      << ", >15 cm " << far;
+            if (nonzero) std::cout << ", range " << mn << ".." << mx << " m";
+            std::cout << std::endl;
+        }
+    }
     if (m_depthLogged < 5) {
         ++m_depthLogged;
         // первые кадры: формат, интринсики и диапазон глубины — сразу видно, доходят ли данные и в каких единицах

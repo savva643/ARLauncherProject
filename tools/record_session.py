@@ -117,22 +117,24 @@ def clear_cmd():
 # Разбор файла
 # ---------------------------------------------------------------------------------------------
 def depth_stats(data, w, h):
-    """По карте глубины: сколько валидных точек, минимум / медиана / максимум (метры)."""
+    """По карте глубины: сколько ненулевых точек, сколько дальше 5 и 15 см, min/median/max по ненулевым (метры)."""
     n = w * h
     try:
         import numpy as np
         d = np.frombuffer(data, dtype="<f2", count=n, offset=28).astype(np.float32)
-        valid = d[(d > 0.05) & np.isfinite(d)]
-        if valid.size == 0:
-            return (0, 0.0, 0.0, 0.0)
-        return (int(valid.size), float(valid.min()), float(np.median(valid)), float(valid.max()))
+        nz = d[np.isfinite(d) & (d > 0.0)]
+        if nz.size == 0:
+            return (0, 0, 0, 0.0, 0.0, 0.0)
+        return (int(nz.size), int(np.count_nonzero(nz > 0.05)), int(np.count_nonzero(nz > 0.15)),
+                float(nz.min()), float(np.median(nz)), float(nz.max()))
     except Exception:  # noqa: BLE001 — без numpy считаем по выборке
         vals = struct.unpack_from(f"<{n}e", data, 28)
         step = max(1, n // 4096)
-        good = sorted(v for v in vals[::step] if v > 0.05 and v == v and v != float("inf"))
-        if not good:
-            return (0, 0.0, 0.0, 0.0)
-        return (len(good) * step, good[0], good[len(good) // 2], good[-1])
+        sample = sorted(v for v in vals[::step] if v == v and v != float("inf") and v > 0.0)
+        if not sample:
+            return (0, 0, 0, 0.0, 0.0, 0.0)
+        return (len(sample) * step, sum(1 for v in sample if v > 0.05) * step,
+                sum(1 for v in sample if v > 0.15) * step, sample[0], sample[len(sample) // 2], sample[-1])
 
 
 def parse(path):
@@ -159,8 +161,8 @@ def parse(path):
                 rec["markers"].append((phone_ns, pc_ns, stage))
             elif kind == T_DEPTH and size >= 28:
                 t, w, h, fx, fy, cx, cy = struct.unpack("<qHH4f", data[:28])
-                valid, mn, md, mx = depth_stats(data, w, h) if size >= 28 + w * h * 2 else (0, 0.0, 0.0, 0.0)
-                rec["depth"].append((t, w, h, fx, fy, cx, cy, valid, mn, md, mx))
+                nz, v5, v15, mn, md, mx = depth_stats(data, w, h) if size >= 28 + w * h * 2 else (0, 0, 0, 0.0, 0.0, 0.0)
+                rec["depth"].append((t, w, h, fx, fy, cx, cy, nz, v5, v15, mn, md, mx))
             elif kind == T_STATE and size >= 106:
                 v = struct.unpack("<qq8B6d2I2HfiffiH", data[:106])
                 rec["state"].append(v + (data[106:106 + v[25]].decode("utf-8", "replace"),))   # 25 — длина строки режима
@@ -403,6 +405,18 @@ def analyze(rec, stages, name=""):
     if not any(p[1] for p in rec["poses"]):
         out.append("ВНИМАНИЕ: ни одной позы с позицией — трекинг остался 3DoF, камера в пространстве не двигалась.")
 
+    # Карты глубины: есть ли в них вообще точки
+    dp = rec["depth"]
+    depth_empty = False
+    if dp:
+        with_nz = sum(1 for x in dp if x[7] > 0)
+        with_far = sum(1 for x in dp if x[9] > 0)
+        out.append(f"Глубина: кадров с ненулевыми точками {with_nz} из {len(dp)}, с точками дальше 15 см {with_far} из {len(dp)}")
+        depth_empty = with_far == 0
+        if depth_empty:
+            out.append("  Карты глубины пустые: ICP не может запуститься, позиция по LiDAR не считается вовсе.")
+        result["summary"]["depth"] = {"frames": len(dp), "with_nonzero": with_nz, "with_points_gt_15cm": with_far}
+
     # Состояние потока: подключение телефона, видео, IMU, глубина, режим трекинга
     st = rec["state"]
     if st:
@@ -412,8 +426,10 @@ def analyze(rec, stages, name=""):
             out.append("Телефон: во время записи не был подключён — датчиков в записи нет, такой записи не хватает.")
             result["summary"]["stream"] = {"connected_s": 0.0, "problems": ["телефон не подключён"]}
         else:
-            lost = (len(st) - len(conn)) * 0.5
-            out.append(f"Телефон: подключён {len(conn) * 0.5:.0f} с из {span:.0f} с"
+            # время подключения — по интервалам между снимками, а не по их числу
+            connected_s = sum((st[i + 1][0] - st[i][0]) * 1e-9 for i in range(len(st) - 1) if st[i][2])
+            lost = max(0.0, span - connected_s)
+            out.append(f"Телефон: подключён {connected_s:.0f} с из {span:.0f} с"
                        + (f", обрывы связи {lost:.0f} с" if lost >= 1 else ""))
             n = len(conn)
             avg = lambda i: sum(s[i] for s in conn) / n
@@ -461,12 +477,18 @@ def analyze(rec, stages, name=""):
         out.append(f"Этап {k}: {st['text']}  ({(t1 - t0) * 1e-9:.1f} с)")
         out.append(fmt_row("ожидалось", exp))
         out.append(fmt_row("LiDAR", lid))
-        out.append(fmt_row("IMU", imu))
+        # Смещение по одному IMU за этап не считаем: двойное интегрирование акселерометра за 10–20 с даёт метры дрейфа
+        if imu:
+            out.append(f"  IMU      поворот {imu[3]:+5.0f}° (смещение по IMU не показатель — дрейф акселерометра)")
         entry = {"stage": k, "text": st["text"], "duration_s": (t1 - t0) * 1e-9,
-                 "expected": vec_dict(exp), "lidar": vec_dict(lid), "imu": vec_dict(imu), "icp": stats}
+                 "expected": vec_dict(exp), "lidar": vec_dict(lid),
+                 "imu": {"yaw_deg": imu[3]} if imu else None, "icp": stats}
         if stats:
-            out.append(f"  ICP: совпало {stats['ok'] * 100:.0f}% кадров, rmse {stats['rmse']:.1f} мм, "
-                       f"inliers {stats['inl']:.2f}, точек {stats['pts']:.0f}, с позицией {stats['six'] * 100:.0f}%")
+            if stats["pts"] < 1:
+                out.append("  ICP: не запускался — в кадрах нет точек с глубиной")
+            else:
+                out.append(f"  ICP: совпало {stats['ok'] * 100:.0f}% кадров, rmse {stats['rmse']:.1f} мм, "
+                           f"inliers {stats['inl']:.2f}, точек {stats['pts']:.0f}")
             total["frames"] += stats["frames"]
             total["ok"] += stats["ok"] * stats["frames"]
             total["six"] += stats["six"] * stats["frames"]
@@ -497,23 +519,24 @@ def analyze(rec, stages, name=""):
                    f"с позицией {summary['sixdof_ratio'] * 100:.0f}%")
     names = {"right": "вправо", "forward": "вперёд", "up": "вверх"}
     summary["scale"] = {}
-    for key in ("right", "forward", "up"):
-        if exp_sum[key] >= 0.05:
-            lr = lid_sum[key] / exp_sum[key]
-            ir = imu_sum[key] / exp_sum[key] if snaps else None
-            summary["scale"][key] = {"lidar": lr, "imu": ir}
-            out.append(f"  Масштаб «{names[key]}»: LiDAR {lr:.2f}"
-                       + (f", IMU {ir:.2f}" if ir is not None else "") + "  (1.00 — точное совпадение с линейкой)")
-            if lr < 0.6:
-                verdict.append(f"LiDAR занижает смещение «{names[key]}» в {1 / max(lr, 0.01):.1f} раза")
-            elif lr > 1.5:
-                verdict.append(f"LiDAR завышает смещение «{names[key]}» в {lr:.1f} раза")
     summary["drift_after_return"] = returns
-    for r in returns:
-        out.append(f"  После возврата на этапе {r['stage']} уход от исходной точки: {r['drift_m'] * 100:.1f} см")
-        if r["drift_m"] > 0.05:
-            verdict.append(f"после возврата на этапе {r['stage']} камера осталась в {r['drift_m'] * 100:.0f} см "
-                           "от исходной точки (дрейф)")
+    if depth_empty or total["ok"] == 0:
+        out.append("  Масштаб и дрейф: не оценены — совмещение по LiDAR не работало, сравнивать не с чем")
+    else:
+        for key in ("right", "forward", "up"):
+            if exp_sum[key] >= 0.05:
+                lr = lid_sum[key] / exp_sum[key]
+                summary["scale"][key] = {"lidar": lr}
+                out.append(f"  Масштаб «{names[key]}»: LiDAR {lr:.2f}  (1.00 — точное совпадение с линейкой)")
+                if lr < 0.6:
+                    verdict.append(f"LiDAR занижает смещение «{names[key]}» в {1 / max(lr, 0.01):.1f} раза")
+                elif lr > 1.5:
+                    verdict.append(f"LiDAR завышает смещение «{names[key]}» в {lr:.1f} раза")
+        for r in returns:
+            out.append(f"  После возврата на этапе {r['stage']} уход от исходной точки: {r['drift_m'] * 100:.1f} см")
+            if r["drift_m"] > 0.05:
+                verdict.append(f"после возврата на этапе {r['stage']} камера осталась в {r['drift_m'] * 100:.0f} см "
+                               "от исходной точки (дрейф)")
 
     # «Телепорты» во время движения
     jumps = find_jumps(rec)
@@ -533,7 +556,9 @@ def analyze(rec, stages, name=""):
     else:
         out.append("  Скачков позы во время движения нет.")
 
-    if total["frames"] and summary["icp_ok_ratio"] < 0.5:
+    if depth_empty:
+        verdict.append("во всех кадрах глубины нет точек дальше 15 см — ICP не запускался, камера в пространстве не двигалась")
+    elif total["frames"] and summary["icp_ok_ratio"] < 0.5:
         verdict.append(f"ICP совмещается только в {summary['icp_ok_ratio'] * 100:.0f}% кадров — позиция по LiDAR ненадёжна")
     result["verdict"] = verdict
     if verdict:
@@ -572,8 +597,8 @@ def export_json(path, out_path):
                    _r(p[6][0]), _r(p[6][1]), _r(p[6][2]), _r(p[7][0]), _r(p[7][1]), _r(p[7][2]), _r(p[7][3])]
                   for p in rec["poses"]],
         "imu": [[s[0], _r(s[1]), _r(s[2]), _r(s[3]), _r(s[4]), _r(s[5]), _r(s[6])] for s in rec["imu"]],
-        "depth": [[d[0], d[1], d[2], _r(d[3], 2), _r(d[4], 2), _r(d[5], 2), _r(d[6], 2), d[7], _r(d[8], 3), _r(d[9], 3), _r(d[10], 3)]
-                 for d in rec["depth"]],
+        "depth": [[d[0], d[1], d[2], _r(d[3], 2), _r(d[4], 2), _r(d[5], 2), _r(d[6], 2), d[7], d[8], d[9],
+                   _r(d[10], 3), _r(d[11], 3), _r(d[12], 3)] for d in rec["depth"]],
         "state": [[s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], _r(s[10], 2), _r(s[11], 1), _r(s[12], 1),
                    _r(s[13], 1), _r(s[14], 2), _r(s[15], 1), s[16], s[17], s[18], s[19], _r(s[20], 1), s[21],
                    _r(s[22], 2), _r(s[23], 4), s[24], s[26]] for s in rec["state"]],
@@ -584,7 +609,8 @@ def export_json(path, out_path):
                       "mount_roll_deg", "lidar_rmse_mm", "lidar_inlier_ratio", "keyframes", "mode"],
             "poses": ["t_ns", "six_dof", "lidar_ok", "rmse_mm", "inlier_ratio", "valid_points", "x", "y", "z", "qw", "qx", "qy", "qz"],
             "imu": ["t_ns", "gx", "gy", "gz", "ax", "ay", "az"],
-            "depth": ["t_ns", "w", "h", "fx", "fy", "cx", "cy", "valid_points", "min_m", "median_m", "max_m"],
+            "depth": ["t_ns", "w", "h", "fx", "fy", "cx", "cy", "nonzero_points", "points_gt_5cm",
+                      "points_gt_15cm", "min_m", "median_m", "max_m"],
         },
     }
     Path(out_path).write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
