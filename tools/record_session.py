@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Запись датчиков по этапам («по линейке») и разбор.
+"""Запись датчиков по этапам («по линейке»), разбор и выгрузка JSON.
 
 Лаунчер пишет файл GLSKREC1: IMU, карты глубины, позы трекера и метки этапов.
-Здесь — список этапов, файл команд для лаунчера и отчёт по готовой записи.
+Здесь — список этапов, файл команд для лаунчера, отчёт по записи и JSON для разбора на другой машине.
 
-    python3 tools/record_session.py <запись.bin>     # отчёт в консоль и в <запись>.txt
+    python3 tools/record_session.py <запись.bin>                    # отчёт в консоль и в <запись>.txt
+    python3 tools/record_session.py <запись.bin> --json <куда.json>  # ещё и JSON с данными
 
 Свой сценарий (расстояния в метрах, поворот в градусах) — ~/.config/glaski/record_stages.json:
     [{"text": "...", "right": 0.1, "forward": 0, "up": 0, "yaw": 0}, ...]
@@ -51,6 +52,10 @@ DEFAULT_STAGES = [
     {"text": "Положите телефон и не трогайте 3 секунды",
      "right": 0.0, "forward": 0.0, "up": 0.0, "yaw": 0.0},
 ]
+
+# «Телепорт»: скачок позы между соседними кадрами глубины, быстрее чем можно двигать рукой
+JUMP_POS_M = 0.08       # больше 8 см за один кадр
+JUMP_ANGLE_DEG = 15.0   # больше 15° за один кадр
 
 
 # ---------------------------------------------------------------------------------------------
@@ -111,8 +116,27 @@ def clear_cmd():
 # ---------------------------------------------------------------------------------------------
 # Разбор файла
 # ---------------------------------------------------------------------------------------------
+def depth_stats(data, w, h):
+    """По карте глубины: сколько валидных точек, минимум / медиана / максимум (метры)."""
+    n = w * h
+    try:
+        import numpy as np
+        d = np.frombuffer(data, dtype="<f2", count=n, offset=28).astype(np.float32)
+        valid = d[(d > 0.05) & np.isfinite(d)]
+        if valid.size == 0:
+            return (0, 0.0, 0.0, 0.0)
+        return (int(valid.size), float(valid.min()), float(np.median(valid)), float(valid.max()))
+    except Exception:  # noqa: BLE001 — без numpy считаем по выборке
+        vals = struct.unpack_from(f"<{n}e", data, 28)
+        step = max(1, n // 4096)
+        good = sorted(v for v in vals[::step] if v > 0.05 and v == v and v != float("inf"))
+        if not good:
+            return (0, 0.0, 0.0, 0.0)
+        return (len(good) * step, good[0], good[len(good) // 2], good[-1])
+
+
 def parse(path):
-    rec = {"imu": [], "poses": [], "markers": [], "depth_frames": 0, "depth_size": None, "meta": []}
+    rec = {"imu": [], "poses": [], "markers": [], "depth": [], "meta": []}
     with open(path, "rb") as f:
         if f.read(8) != MAGIC:
             raise ValueError("это не файл записи GlaskiOS")
@@ -134,15 +158,16 @@ def parse(path):
                 phone_ns, pc_ns, stage = struct.unpack("<qqi", data[:20])
                 rec["markers"].append((phone_ns, pc_ns, stage))
             elif kind == T_DEPTH and size >= 28:
-                t, w, h = struct.unpack("<qHH", data[:12])
-                rec["depth_frames"] += 1
-                if rec["depth_size"] is None:
-                    rec["depth_size"] = (w, h)
+                t, w, h, fx, fy, cx, cy = struct.unpack("<qHH4f", data[:28])
+                valid, mn, md, mx = depth_stats(data, w, h) if size >= 28 + w * h * 2 else (0, 0.0, 0.0, 0.0)
+                rec["depth"].append((t, w, h, fx, fy, cx, cy, valid, mn, md, mx))
             elif kind == T_META:
                 rec["meta"].append(data.decode("utf-8", "replace"))
     rec["imu"].sort(key=lambda s: s[0])
     rec["poses"].sort(key=lambda s: s[0])
+    rec["depth"].sort(key=lambda s: s[0])
     rec["markers"].sort(key=lambda m: m[0] if m[0] > 0 else m[1])
+    rec["pose_times"] = [p[0] for p in rec["poses"]]
     return rec
 
 
@@ -170,7 +195,6 @@ def qnorm(q):
 def qrot(q, v):
     w, x, y, z = q
     vx, vy, vz = v
-    # v + 2w(q x v) + 2 q x (q x v)
     tx, ty, tz = 2.0 * (y * vz - z * vy), 2.0 * (z * vx - x * vz), 2.0 * (x * vy - y * vx)
     return (vx + w * tx + (y * tz - z * ty),
             vy + w * ty + (z * tx - x * tz),
@@ -183,6 +207,12 @@ def qexp(w):
         return qnorm((1.0, 0.5 * w[0], 0.5 * w[1], 0.5 * w[2]))
     s = math.sin(0.5 * a) / a
     return (math.cos(0.5 * a), w[0] * s, w[1] * s, w[2] * s)
+
+
+def qangle_deg(a, b):
+    """Угол между двумя ориентациями, градусы."""
+    d = abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])
+    return math.degrees(2.0 * math.acos(max(-1.0, min(1.0, d))))
 
 
 def quat_from_matrix(m):
@@ -279,7 +309,7 @@ def imu_stage(snaps, k):
     d = tuple(b[1][i] - a[1][i] for i in range(3))
     q_cam = qmul(a[0], CAM_IN_DEVICE)                 # мир -> камера (OpenCV)
     local = qrot(qconj(q_cam), d)
-    f0 = qrot(qmul(a[0], CAM_IN_DEVICE), (0.0, 0.0, 1.0))
+    f0 = qrot(q_cam, (0.0, 0.0, 1.0))
     f1 = qrot(qmul(b[0], CAM_IN_DEVICE), (0.0, 0.0, 1.0))
     yaw = wrap_deg(math.degrees(math.atan2(f1[0], f1[1]) - math.atan2(f0[0], f0[1])))
     return (local[0], local[2], -local[1], yaw)
@@ -314,46 +344,77 @@ def lidar_stage(rec, k, t0, t1):
     return (local[0], -local[2], local[1], yaw), stats
 
 
+def find_jumps(rec):
+    """«Телепорты»: скачки позиции или ориентации между соседними кадрами глубины."""
+    poses = rec["poses"]
+    out = []
+    for a, b in zip(poses, poses[1:]):
+        dt = (b[0] - a[0]) * 1e-9
+        if dt <= 0 or dt > 0.5:
+            continue
+        d = math.sqrt(sum((b[6][i] - a[6][i]) ** 2 for i in range(3)))
+        ang = qangle_deg(a[7], b[7])
+        if d > JUMP_POS_M or ang > JUMP_ANGLE_DEG:
+            out.append({"t_ns": b[0], "dt_s": dt, "step_m": d, "angle_deg": ang, "speed_mps": d / dt})
+    return out
+
+
+def stage_of_time(markers, t):
+    cur = None
+    for m in markers:
+        if (m[0] if m[0] > 0 else m[1]) <= t:
+            cur = m[2]
+    return cur
+
+
 def fmt_row(name, v):
     if v is None:
         return f"  {name:<8} нет данных"
-    return f"  {name:<8} вправо {v[0] * 100:6.1f}  вперёд {v[1] * 100:6.1f}  вверх {v[2] * 100:6.1f} см   поворот {v[3]:+5.0f}°"
+    return (f"  {name:<8} вправо {v[0] * 100:6.1f}  вперёд {v[1] * 100:6.1f}  вверх {v[2] * 100:6.1f} см"
+            f"   поворот {v[3]:+5.0f}°")
 
 
-def report_lines(path):
-    rec = parse(path)
-    rec["pose_times"] = [p[0] for p in rec["poses"]]
-    stages = load_stages()
+def vec_dict(v):
+    if v is None:
+        return None
+    return {"right_m": v[0], "forward_m": v[1], "up_m": v[2], "yaw_deg": v[3]}
+
+
+def analyze(rec, stages, name=""):
+    """Возвращает (строки отчёта, данные для JSON)."""
     markers = rec["markers"]
     out = []
-    out.append(f"Запись: {path}")
-    out.append(f"IMU: {len(rec['imu'])} сэмплов, кадров глубины: {rec['depth_frames']}"
-               + (f" ({rec['depth_size'][0]}x{rec['depth_size'][1]})" if rec["depth_size"] else "")
-               + f", поз трекера: {len(rec['poses'])}, меток: {len(markers)}")
+    if name:
+        out.append(f"Запись: {name}")
+    size = f" ({rec['depth'][0][1]}x{rec['depth'][0][2]})" if rec["depth"] else ""
+    out.append(f"IMU: {len(rec['imu'])} сэмплов, кадров глубины: {len(rec['depth'])}{size}, "
+               f"поз трекера: {len(rec['poses'])}, меток: {len(markers)}")
+    result = {"stages": [], "summary": {}, "verdict": []}
     if not markers:
         out.append("Меток этапов нет — запись слишком короткая или лаунчер не получал команды.")
-        return out
+        return out, result
     if rec["imu"]:
         span = (rec["imu"][-1][0] - rec["imu"][0][0]) * 1e-9
         out.append(f"Длительность: {span:.1f} с, IMU {len(rec['imu']) / max(span, 1e-3):.0f} Гц")
+        result["summary"]["duration_s"] = span
     if not any(p[1] for p in rec["poses"]):
         out.append("ВНИМАНИЕ: ни одной позы с позицией — трекинг остался 3DoF, камера в пространстве не двигалась.")
 
     snaps = imu_snapshots(rec)
-    total = {"frames": 0, "ok": 0, "six": 0}
+    total = {"frames": 0, "ok": 0.0, "six": 0.0}
     exp_sum = {"right": 0.0, "forward": 0.0, "up": 0.0}
     lid_sum = {"right": 0.0, "forward": 0.0, "up": 0.0}
     imu_sum = {"right": 0.0, "forward": 0.0, "up": 0.0}
-    origin = None
-    returns = []
+    origin, returns, verdict = None, [], []
 
     for i, m in enumerate(markers):
         k = m[2]
+        st = stages[k] if k < len(stages) else {"text": "", "right": 0, "forward": 0, "up": 0, "yaw": 0}
         if i + 1 >= len(markers):
-            out.append(f"Этап {k}: {stages[k]['text'] if k < len(stages) else ''} — последний, движение не измерено")
+            out.append("")
+            out.append(f"Этап {k}: {st['text']} — последний, движение не измерено")
             break
         nxt = markers[i + 1]
-        st = stages[k] if k < len(stages) else {"text": "", "right": 0, "forward": 0, "up": 0, "yaw": 0}
         t0 = m[0] if m[0] > 0 else m[1]
         t1 = nxt[0] if nxt[0] > 0 else nxt[1]
         lid, stats = lidar_stage(rec, k, t0, t1)
@@ -364,12 +425,15 @@ def report_lines(path):
         out.append(fmt_row("ожидалось", exp))
         out.append(fmt_row("LiDAR", lid))
         out.append(fmt_row("IMU", imu))
+        entry = {"stage": k, "text": st["text"], "duration_s": (t1 - t0) * 1e-9,
+                 "expected": vec_dict(exp), "lidar": vec_dict(lid), "imu": vec_dict(imu), "icp": stats}
         if stats:
             out.append(f"  ICP: совпало {stats['ok'] * 100:.0f}% кадров, rmse {stats['rmse']:.1f} мм, "
                        f"inliers {stats['inl']:.2f}, точек {stats['pts']:.0f}, с позицией {stats['six'] * 100:.0f}%")
             total["frames"] += stats["frames"]
             total["ok"] += stats["ok"] * stats["frames"]
             total["six"] += stats["six"] * stats["frames"]
+        result["stages"].append(entry)
         for j, key in enumerate(("right", "forward", "up")):
             if exp[j] >= 0.05:
                 exp_sum[key] += exp[j]
@@ -378,56 +442,127 @@ def report_lines(path):
                 if imu:
                     imu_sum[key] += imu[j]
         # возврат в исходную точку: накопленное смещение от начала записи
-        if lid and origin is None and k == 0:
+        if origin is None and k == 0:
             origin = pose_at(rec["poses"], rec["pose_times"], t0)
-        if lid and origin is not None and exp[0] < -0.05 or (lid and origin is not None and exp[1] < -0.05):
+        if lid and origin is not None and (exp[0] < -0.05 or exp[1] < -0.05 or exp[2] < -0.05):
             end = pose_at(rec["poses"], rec["pose_times"], t1)
             if end:
-                drift = math.sqrt(sum((end[6][i] - origin[6][i]) ** 2 for i in range(3)))
-                returns.append((k, drift))
+                drift = math.sqrt(sum((end[6][j] - origin[6][j]) ** 2 for j in range(3)))
+                returns.append({"stage": k, "drift_m": drift})
 
     out.append("")
     out.append("Итог")
+    summary = result["summary"]
     if total["frames"]:
-        out.append(f"  ICP: совпало {total['ok'] / total['frames'] * 100:.0f}% кадров, "
-                   f"с позицией {total['six'] / total['frames'] * 100:.0f}%")
+        summary["icp_ok_ratio"] = total["ok"] / total["frames"]
+        summary["sixdof_ratio"] = total["six"] / total["frames"]
+        out.append(f"  ICP: совпало {summary['icp_ok_ratio'] * 100:.0f}% кадров, "
+                   f"с позицией {summary['sixdof_ratio'] * 100:.0f}%")
     names = {"right": "вправо", "forward": "вперёд", "up": "вверх"}
-    verdict = []
+    summary["scale"] = {}
     for key in ("right", "forward", "up"):
         if exp_sum[key] >= 0.05:
             lr = lid_sum[key] / exp_sum[key]
             ir = imu_sum[key] / exp_sum[key] if snaps else None
+            summary["scale"][key] = {"lidar": lr, "imu": ir}
             out.append(f"  Масштаб «{names[key]}»: LiDAR {lr:.2f}"
                        + (f", IMU {ir:.2f}" if ir is not None else "") + "  (1.00 — точное совпадение с линейкой)")
             if lr < 0.6:
                 verdict.append(f"LiDAR занижает смещение «{names[key]}» в {1 / max(lr, 0.01):.1f} раза")
             elif lr > 1.5:
                 verdict.append(f"LiDAR завышает смещение «{names[key]}» в {lr:.1f} раза")
-    for k, drift in returns:
-        out.append(f"  После возврата на этапе {k} уход от исходной точки: {drift * 100:.1f} см")
-        if drift > 0.05:
-            verdict.append(f"после возврата на этапе {k} камера осталась в {drift * 100:.0f} см от исходной точки (дрейф)")
-    if total["frames"] and total["ok"] / total["frames"] < 0.5:
-        verdict.append(f"ICP совмещается только в {total['ok'] / total['frames'] * 100:.0f}% кадров — позиция по LiDAR ненадёжна")
+    summary["drift_after_return"] = returns
+    for r in returns:
+        out.append(f"  После возврата на этапе {r['stage']} уход от исходной точки: {r['drift_m'] * 100:.1f} см")
+        if r["drift_m"] > 0.05:
+            verdict.append(f"после возврата на этапе {r['stage']} камера осталась в {r['drift_m'] * 100:.0f} см "
+                           "от исходной точки (дрейф)")
+
+    # «Телепорты» во время движения
+    jumps = find_jumps(rec)
+    for j in jumps:
+        j["stage"] = stage_of_time(markers, j["t_ns"])
+    summary["jumps"] = jumps
+    if jumps:
+        worst = max(jumps, key=lambda j: j["step_m"])
+        out.append(f"  Скачки позы («телепорты»): {len(jumps)} шт., самый большой {worst['step_m'] * 100:.0f} см "
+                   f"за {worst['dt_s'] * 1000:.0f} мс (этап {worst['stage']})")
+        for j in jumps[:8]:
+            out.append(f"    этап {j['stage']}, t={j['t_ns'] * 1e-9:.2f} с: сдвиг {j['step_m'] * 100:.1f} см, "
+                       f"поворот {j['angle_deg']:.1f}° за {j['dt_s'] * 1000:.0f} мс")
+        if len(jumps) > 8:
+            out.append(f"    … и ещё {len(jumps) - 8}")
+        verdict.append(f"обнаружено скачков позы во время движения: {len(jumps)} — камера «телепортируется»")
+    else:
+        out.append("  Скачков позы во время движения нет.")
+
+    if total["frames"] and summary["icp_ok_ratio"] < 0.5:
+        verdict.append(f"ICP совмещается только в {summary['icp_ok_ratio'] * 100:.0f}% кадров — позиция по LiDAR ненадёжна")
+    result["verdict"] = verdict
     if verdict:
         out.append("  Вывод: " + "; ".join(verdict) + ".")
     else:
         out.append("  Вывод: смещение по LiDAR совпадает с линейкой в пределах погрешности.")
-    return out
+    return out, result
+
+
+def report_lines(path):
+    rec = parse(path)
+    lines, _ = analyze(rec, load_stages(), path)
+    return lines
 
 
 def report(path):
     return "\n".join(report_lines(path)) + "\n"
 
 
+def _r(x, nd=6):
+    return round(float(x), nd)
+
+
+def export_json(path, out_path):
+    """Данные для разбора на другой машине: сводка, этапы, ряды поз, IMU и статистика глубины."""
+    rec = parse(path)
+    lines, result = analyze(rec, load_stages(), path)
+    data = {
+        "format": "glaski-record-1",
+        "source": Path(path).name,
+        "report": lines,
+        "stages_script": load_stages(),
+        "result": result,
+        "markers": [[m[0], m[1], m[2]] for m in rec["markers"]],
+        "poses": [[p[0], int(p[1]), int(p[2]), _r(p[3], 3), _r(p[4], 4), p[5],
+                   _r(p[6][0]), _r(p[6][1]), _r(p[6][2]), _r(p[7][0]), _r(p[7][1]), _r(p[7][2]), _r(p[7][3])]
+                  for p in rec["poses"]],
+        "imu": [[s[0], _r(s[1]), _r(s[2]), _r(s[3]), _r(s[4]), _r(s[5]), _r(s[6])] for s in rec["imu"]],
+        "depth": [[d[0], d[1], d[2], _r(d[3], 2), _r(d[4], 2), _r(d[5], 2), _r(d[6], 2), d[7], _r(d[8], 3), _r(d[9], 3), _r(d[10], 3)]
+                 for d in rec["depth"]],
+        "columns": {
+            "poses": ["t_ns", "six_dof", "lidar_ok", "rmse_mm", "inlier_ratio", "valid_points", "x", "y", "z", "qw", "qx", "qy", "qz"],
+            "imu": ["t_ns", "gx", "gy", "gz", "ax", "ay", "az"],
+            "depth": ["t_ns", "w", "h", "fx", "fy", "cx", "cy", "valid_points", "min_m", "median_m", "max_m"],
+        },
+    }
+    Path(out_path).write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return out_path
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
         print(__doc__)
         sys.exit(1)
-    text = report(sys.argv[1])
+    text = report(args[0])
     print(text, end="")
     try:
-        Path(sys.argv[1] + ".txt").write_text(text, encoding="utf-8")
-        print(f"Отчёт сохранён: {sys.argv[1]}.txt")
+        Path(args[0] + ".txt").write_text(text, encoding="utf-8")
+        print(f"Отчёт сохранён: {args[0]}.txt")
     except OSError as e:
         print(f"Не удалось сохранить отчёт: {e}")
+    if "--json" in sys.argv:
+        out = sys.argv[sys.argv.index("--json") + 1]
+        try:
+            export_json(args[0], out)
+            print(f"JSON выгружен: {out}")
+        except (OSError, ValueError, IndexError) as e:
+            print(f"Не удалось выгрузить JSON: {e}")

@@ -250,7 +250,7 @@ def run_headless(args):
 def run_gui():
     try:
         import tkinter as tk
-        from tkinter import ttk, messagebox
+        from tkinter import ttk, messagebox, filedialog
     except ImportError:
         print("Нужен Tk для окна: sudo apt install python3-tk\n"
               "Без окна: python3 tools/glaski_control.py --run")
@@ -367,7 +367,7 @@ def run_gui():
     # --- вкладка «Запись»: проверка трекинга по линейке, этапы и отчёт
     rec_tab = ttk.Frame(notebook)
     notebook.add(rec_tab, text="Запись")
-    rec_state = {"path": "", "stage": 0}
+    rec_state = {"path": "", "stage": 0, "last": ""}
     rec_title = tk.StringVar(value="Запись не запущена")
     rec_hint = tk.StringVar(value="Запустите лаунчер (кнопка «Запустить») — команды записи читает он.")
     rec_path = tk.StringVar(value="")
@@ -400,11 +400,29 @@ def run_gui():
         rec_push()
         lines.put((f"[Запись] этап {rec_state['stage']}\n", None))
 
+    def rec_export_ask(path):
+        """Спрашиваем, куда выгрузить JSON с данными записи, и выгружаем."""
+        out = filedialog.asksaveasfilename(parent=root, title="Куда выгрузить JSON с данными записи",
+                                           initialdir=str(Path(path).parent),
+                                           initialfile=Path(path).with_suffix(".json").name,
+                                           defaultextension=".json",
+                                           filetypes=[("JSON", "*.json"), ("Все файлы", "*.*")])
+        if not out:
+            lines.put(("Выгрузка JSON отменена. Запись на месте; выгрузить позже: "
+                       "python3 tools/record_session.py <файл.bin> --json <куда.json>\n", None))
+            return
+        try:
+            rs.export_json(path, out)
+            lines.put((f"[Запись] JSON выгружен: {out}\n", "ok"))
+        except Exception as e:  # noqa: BLE001 — окно не должно падать из-за выгрузки
+            lines.put((f"Не удалось выгрузить JSON: {e}\n", "err"))
+
     def rec_stop():
         if not rec_state["path"]:
             return
         path = rec_state["path"]
         rec_state["path"] = ""
+        rec_state["last"] = path
         rs.write_cmd("", rec_state["stage"], "", "")
         rec_title.set("Запись остановлена, разбираю…")
         rec_hint.set("")
@@ -415,6 +433,7 @@ def run_gui():
             except Exception as e:  # noqa: BLE001 — разбор не должен ронять окно
                 text = f"Не удалось разобрать запись: {e}\n"
             lines.put((text, None))
+            root.after(0, lambda: rec_export_ask(path))
 
         # лаунчер закрывает файл не мгновенно — ждём секунду с половиной
         root.after(1500, lambda: threading.Thread(target=work, daemon=True).start())
@@ -427,6 +446,9 @@ def run_gui():
     ttk.Button(rec_bar, text="⏺ Начать запись", style="Accent.TButton", command=rec_start).pack(side="left", padx=3)
     ttk.Button(rec_bar, text="➡ Следующий этап", command=rec_next).pack(side="left", padx=3)
     ttk.Button(rec_bar, text="⏹ Остановить и отчёт", command=rec_stop).pack(side="left", padx=3)
+    ttk.Button(rec_bar, text="💾 Выгрузить JSON",
+               command=lambda: rec_export_ask(rec_state["last"]) if rec_state.get("last") else messagebox.showinfo(
+                   "GlaskiOS", "Сначала запишите тест — выгружать пока нечего")).pack(side="left", padx=3)
     ttk.Label(rec_tab, textvariable=rec_path, style="Hint.TLabel").pack(anchor="w", padx=10)
     plan = "\n".join(f"{i}. {s['text']}  —  {rs.expect_text(s)}" for i, s in enumerate(rs.load_stages()))
     ttk.Label(rec_tab, text="Сценарий (свой — в ~/.config/glaski/record_stages.json):\n" + plan, justify="left",
