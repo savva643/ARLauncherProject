@@ -20,7 +20,11 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import record_session as rs  # noqa: E402  сценарий и разбор записи датчиков
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER_SRC = ROOT / "ARLauncher"
@@ -359,6 +363,74 @@ def run_gui():
             "  L — LiDAR цветом,  P — репроекция,  O — предсказание,  Esc — выход\n"
             "  Щипок (большой + указательный) — взять объект, отпустить — оставить (запомнится)")
     ttk.Label(info_tab, text=text, justify="left").pack(anchor="w", padx=10, pady=10)
+
+    # --- вкладка «Запись»: проверка трекинга по линейке, этапы и отчёт
+    rec_tab = ttk.Frame(notebook)
+    notebook.add(rec_tab, text="Запись")
+    rec_state = {"path": "", "stage": 0}
+    rec_title = tk.StringVar(value="Запись не запущена")
+    rec_hint = tk.StringVar(value="Запустите лаунчер (кнопка «Запустить») — команды записи читает он.")
+    rec_path = tk.StringVar(value="")
+
+    def rec_push():
+        stages = rs.load_stages()
+        k = min(rec_state["stage"], len(stages) - 1)
+        st = stages[k]
+        rs.write_cmd(rec_state["path"], k, st["text"], rs.expect_text(st))
+        rec_title.set(f"Этап {k} из {len(stages) - 1}: {st['text']}")
+        rec_hint.set("Ожидаем: " + rs.expect_text(st) + ". Сделали — нажмите «Следующий этап».")
+        rec_path.set(rec_state["path"] or "")
+
+    def rec_start():
+        d = Path.home() / ".local" / "share" / "glaski" / "recordings"
+        d.mkdir(parents=True, exist_ok=True)
+        rec_state["path"] = str(d / f"rec-{time.strftime('%Y%m%d-%H%M%S')}.bin")
+        rec_state["stage"] = 0
+        rec_push()
+        lines.put((f"[Запись] начата: {rec_state['path']}\n", "cmd"))
+
+    def rec_next():
+        if not rec_state["path"]:
+            messagebox.showinfo("GlaskiOS", "Сначала нажмите «Начать запись»")
+            return
+        if rec_state["stage"] + 1 >= len(rs.load_stages()):
+            messagebox.showinfo("GlaskiOS", "Это последний этап — нажмите «Остановить и отчёт»")
+            return
+        rec_state["stage"] += 1
+        rec_push()
+        lines.put((f"[Запись] этап {rec_state['stage']}\n", None))
+
+    def rec_stop():
+        if not rec_state["path"]:
+            return
+        path = rec_state["path"]
+        rec_state["path"] = ""
+        rs.write_cmd("", rec_state["stage"], "", "")
+        rec_title.set("Запись остановлена, разбираю…")
+        rec_hint.set("")
+
+        def work():
+            try:
+                text = rs.report(path)
+            except Exception as e:  # noqa: BLE001 — разбор не должен ронять окно
+                text = f"Не удалось разобрать запись: {e}\n"
+            lines.put((text, None))
+
+        # лаунчер закрывает файл не мгновенно — ждём секунду с половиной
+        root.after(1500, lambda: threading.Thread(target=work, daemon=True).start())
+
+    ttk.Label(rec_tab, textvariable=rec_title, font=("TkDefaultFont", 11, "bold"), wraplength=900,
+              justify="left").pack(anchor="w", padx=10, pady=(10, 4))
+    ttk.Label(rec_tab, textvariable=rec_hint, wraplength=900, justify="left").pack(anchor="w", padx=10, pady=(0, 8))
+    rec_bar = ttk.Frame(rec_tab)
+    rec_bar.pack(anchor="w", padx=10, pady=4)
+    ttk.Button(rec_bar, text="⏺ Начать запись", style="Accent.TButton", command=rec_start).pack(side="left", padx=3)
+    ttk.Button(rec_bar, text="➡ Следующий этап", command=rec_next).pack(side="left", padx=3)
+    ttk.Button(rec_bar, text="⏹ Остановить и отчёт", command=rec_stop).pack(side="left", padx=3)
+    ttk.Label(rec_tab, textvariable=rec_path, style="Hint.TLabel").pack(anchor="w", padx=10)
+    plan = "\n".join(f"{i}. {s['text']}  —  {rs.expect_text(s)}" for i, s in enumerate(rs.load_stages()))
+    ttk.Label(rec_tab, text="Сценарий (свой — в ~/.config/glaski/record_stages.json):\n" + plan, justify="left",
+              wraplength=900).pack(anchor="w", padx=10, pady=10)
 
     # --- правая колонка: журнал
     status = tk.StringVar(value="Готово")

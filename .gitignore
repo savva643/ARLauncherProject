@@ -5,3 +5,4 @@ third_party/openvins/
 *.spv
 build/
 build_vk/
+__pycache__/
