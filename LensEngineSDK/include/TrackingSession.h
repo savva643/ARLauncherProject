@@ -12,6 +12,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -191,6 +192,16 @@ private:
     glm::dquat fromRenderRotation(const glm::dquat& render) const;
     void applyRelocalization(const LidarOdometry::Pose& savedFromCurrent);
     void sceneLoop();
+    // Последние сэмплы IMU — для детектора покоя между кадрами глубины
+    struct ImuLite {
+        int64_t tNs;
+        glm::dvec3 gyro;
+        glm::dvec3 accel;
+    };
+    mutable std::mutex m_imuWinMutex;
+    std::deque<ImuLite> m_imuWin;
+    bool imuStill(int64_t fromNs, int64_t toNs) const;
+
     std::atomic<int64_t> m_lidarFixT{0};
     int64_t m_lastDepthT = 0;
     std::atomic<int> m_lidarKeyframes{0};

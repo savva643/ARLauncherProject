@@ -26,10 +26,10 @@ class LidarOdometry {
 public:
     struct Config {
         int step = 2;                    // 256x192 -> 128x96 точек
-        float minDepth = 0.15f;
+        float minDepth = 0.30f;          // ближе — руки и собственное тело: они двигаются и путают ICP
         float maxDepth = 5.0f;
         int iterations = 12;
-        float maxPointDist = 0.20f;      // ассоциация в первой итерации, м (дальше сужается до 0.05)
+        float maxPointDist = 0.15f;      // ассоциация в первой итерации, м (дальше сужается до finalDist)
         float minNormalDot = 0.7f;
         float keyframeDist = 0.25f;      // новый ключевой кадр через 25 см ...
         float keyframeAngleDeg = 20.0f;  // ... или 20°
@@ -42,6 +42,15 @@ public:
         size_t maxKeyframes = 300;
         double rotPrior = 0.05;          // вес поворота от IMU, м^2 на радиан^2 на точку
         double transPrior = 0.02;        // вес предсказанного смещения на точку
+        double weakDirection = 0.02;     // направление слабое, если информации в нём меньше этого на точку
+        double weakPriorGain = 20.0;     // во сколько раз прижать слабое направление к предсказанию
+        double maxAngleChangeDeg = 0.3;  // насколько ICP может повернуть начальное приближение: гироскоп между
+                                          // кадрами точен, ICP только снимает накопленный дрейф (иначе поза «уплывает»)
+        double maxTranslationChange = 0.05;   // и насколько сдвинуть его за кадр, м
+        float trimRatio = 1.0f;          // доля лучших соответствий в каждой итерации (1 — без отсечения)
+        bool maskMoving = true;          // выкидывать точки, которые изменились по сравнению с прошлым кадром (руки, люди)
+        float maskTolBase = 0.10f;       // допустимое изменение глубины, м (+ maskTolRel от дальности)
+        float maskTolRel = 0.05f;
     };
 
     struct Pose {
@@ -74,9 +83,10 @@ public:
     /// depth — метры (0/NaN — нет данных); интринсики в пикселях карты глубины;
     /// imuWorldFromCam — ориентация камеры по IMU на момент карты (тот же мир);
     /// imuDelta — смещение камеры с прошлой карты по IMU (если есть), иначе — постоянная скорость
+    /// still — IMU говорит, что с прошлой карты телефон не двигался: тогда поза не должна меняться
     Result process(int64_t tNs, const float* depth, int width, int height,
                    float fx, float fy, float cx, float cy, const glm::dquat& imuWorldFromCam,
-                   const glm::dvec3* imuDelta = nullptr);
+                   const glm::dvec3* imuDelta = nullptr, bool still = false);
 
     bool initialized() const { return !m_keyframes.empty(); }
     size_t keyframeCount() const { return m_keyframes.size(); }
@@ -126,8 +136,13 @@ private:
         double transPriorScale;
         double maxAngleChangeDeg;   // насколько ICP может повернуть начальное приближение
         double minInlierRatio;
+        double maxTranslationChange; // и насколько сдвинуть его, м
+        bool pinWeak;               // прижимать слабые направления к предсказанию (при поиске знакомого места — нет)
     };
     void buildFrame(const float* depth, int width, int height, float fx, float fy, float cx, float cy, Frame& out) const;
+    /// Маска движущихся точек: сравнение с прошлой картой глубины, повёрнутой по гироскопу
+    void maskDynamic(std::vector<float>& depth, int width, int height, float fx, float fy, float cx, float cy,
+                     const glm::dquat& imuWorldFromCam);
     static void computeNormals(Frame& f);
     IcpResult align(const Frame& src, const Keyframe& key, const Pose& keyFromCamInit,
                     const AlignParams* params = nullptr) const;
@@ -147,6 +162,14 @@ private:
     int m_failures = 0;
     bool m_floorValid = false;
     double m_floorZ = 0.0;
+
+    // прошлая карта глубины — для маски движущихся точек
+    std::vector<float> m_prevDepth;
+    int m_prevW = 0;
+    int m_prevH = 0;
+    float m_prevFx = 0, m_prevFy = 0, m_prevCx = 0, m_prevCy = 0;
+    glm::dquat m_prevImu{1, 0, 0, 0};
+    bool m_havePrev = false;
 
     // статистика для диагностики (сводка раз в 2 с)
     int64_t m_statT0 = 0;

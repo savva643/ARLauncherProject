@@ -73,6 +73,44 @@ bool solve6(double H[6][6], const double b[6], double x[6])
     return true;
 }
 
+// Собственные значения и векторы симметричной 3x3 (циклический метод Якоби); векторы — в столбцах vec
+void eigen3(const double A[3][3], double val[3], double vec[3][3])
+{
+    double a[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            a[i][j] = A[i][j];
+            vec[i][j] = i == j ? 1.0 : 0.0;
+        }
+    for (int sweep = 0; sweep < 8; ++sweep) {
+        if (std::fabs(a[0][1]) + std::fabs(a[0][2]) + std::fabs(a[1][2]) < 1e-15) break;
+        for (int p = 0; p < 2; ++p) {
+            for (int q = p + 1; q < 3; ++q) {
+                if (std::fabs(a[p][q]) < 1e-18) continue;
+                const double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                const double t = (theta >= 0 ? 1.0 : -1.0) / (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
+                const double c = 1.0 / std::sqrt(t * t + 1.0), sn = t * c;
+                for (int k = 0; k < 3; ++k) {
+                    const double akp = a[k][p], akq = a[k][q];
+                    a[k][p] = c * akp - sn * akq;
+                    a[k][q] = sn * akp + c * akq;
+                }
+                for (int k = 0; k < 3; ++k) {
+                    const double apk = a[p][k], aqk = a[q][k];
+                    a[p][k] = c * apk - sn * aqk;
+                    a[q][k] = sn * apk + c * aqk;
+                }
+                for (int k = 0; k < 3; ++k) {
+                    const double vkp = vec[k][p], vkq = vec[k][q];
+                    vec[k][p] = c * vkp - sn * vkq;
+                    vec[k][q] = sn * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 3; ++i) val[i] = a[i][i];
+}
+
 // Минимальное собственное значение симметричной 3x3 (аналитически)
 double minEigen3(const double A[3][3])
 {
@@ -123,6 +161,15 @@ LidarOdometry::Config LidarOdometry::configFromEnv()
     c.finalDist = float(envDouble("ARL_ICP_FINAL_DIST", c.finalDist));
     c.step = int(envDouble("ARL_ICP_STEP", c.step));
     c.transPrior = envDouble("ARL_ICP_TRANS_PRIOR", c.transPrior);
+    c.maxAngleChangeDeg = envDouble("ARL_ICP_MAX_ANGLE_DEG", c.maxAngleChangeDeg);
+    c.maxTranslationChange = envDouble("ARL_ICP_MAX_TRANS", c.maxTranslationChange);
+    c.trimRatio = float(envDouble("ARL_ICP_TRIM", c.trimRatio));
+    c.weakDirection = envDouble("ARL_ICP_WEAK", c.weakDirection);
+    c.weakPriorGain = envDouble("ARL_ICP_WEAK_GAIN", c.weakPriorGain);
+    c.minDepth = float(envDouble("ARL_ICP_MIN_DEPTH", c.minDepth));
+    c.maskMoving = envDouble("ARL_ICP_MASK_MOVING", c.maskMoving ? 1.0 : 0.0) > 0.5;
+    c.maskTolBase = float(envDouble("ARL_ICP_MASK_TOL", c.maskTolBase));
+    c.maskTolRel = float(envDouble("ARL_ICP_MASK_TOL_REL", c.maskTolRel));
     return c;
 }
 
@@ -168,8 +215,34 @@ void LidarOdometry::report(int64_t tNs, bool ok, double inlierRatio, double rmse
     m_statValid = 0.0;
 }
 
+// Движущиеся предметы (руки, человек перед камерой) путают ICP: поза «уезжает» за ними. Сравниваем кадр
+// с прошлым, повёрнутым по гироскопу: где глубина изменилась сильнее допуска — точка не статична, выкидываем
+void LidarOdometry::maskDynamic(std::vector<float>& depth, int width, int height, float fx, float fy, float cx, float cy,
+                                const glm::dquat& imuWorldFromCam)
+{
+    if (!m_havePrev || m_prevW != width || m_prevH != height || m_prevFx != fx || m_prevFy != fy) return;
+    const glm::dmat3 R = glm::mat3_cast(glm::conjugate(m_prevImu) * imuWorldFromCam);   // текущая камера -> прошлая
+    for (int v = 0; v < height; ++v) {
+        for (int u = 0; u < width; ++u) {
+            const float d = depth[size_t(v) * width + u];
+            if (!(d > 0.05f) || !std::isfinite(d)) continue;
+            const glm::dvec3 p = R * glm::dvec3((u - cx) / fx * d, (v - cy) / fy * d, d);
+            if (p.z < 0.05) continue;
+            const int up = int(std::lround(m_prevFx * p.x / p.z + m_prevCx));
+            const int vp = int(std::lround(m_prevFy * p.y / p.z + m_prevCy));
+            if (up < 0 || vp < 0 || up >= width || vp >= height) continue;
+            const float dp = m_prevDepth[size_t(vp) * width + up];
+            if (!(dp > 0.05f) || !std::isfinite(dp)) continue;   // в прошлом кадре тут ничего не было — не знаем
+            if (std::fabs(dp - float(p.z)) > m_cfg.maskTolBase + m_cfg.maskTolRel * float(p.z)) {
+                depth[size_t(v) * width + u] = 0.0f;
+            }
+        }
+    }
+}
+
 void LidarOdometry::reset()
 {
+    m_havePrev = false;
     m_keyframes.clear();
     m_current = -1;
     m_nextId = 0;
@@ -237,7 +310,8 @@ void LidarOdometry::computeNormals(Frame& out)
 LidarOdometry::IcpResult LidarOdometry::align(const Frame& src, const Keyframe& key, const Pose& keyFromCamInit,
                                               const AlignParams* params) const
 {
-    const AlignParams defaults{m_cfg.maxPointDist, m_cfg.iterations, 1.0, 1.0, 10.0, m_cfg.minInlierRatio};
+    const AlignParams defaults{m_cfg.maxPointDist, m_cfg.iterations, 1.0, 1.0, m_cfg.maxAngleChangeDeg, m_cfg.minInlierRatio,
+                               m_cfg.maxTranslationChange, true};
     const AlignParams& P = params ? *params : defaults;
     IcpResult res;
     Pose T = keyFromCamInit;
@@ -248,14 +322,20 @@ LidarOdometry::IcpResult LidarOdometry::align(const Frame& src, const Keyframe& 
     double sse = 0.0;
     bool degenerate = false;
 
+    struct Corr {
+        double r;
+        double J[6];
+    };
+    std::vector<Corr> corrs;
+
     for (int it = 0; it < iters; ++it) {
         const double maxD = P.startDist + (m_cfg.finalDist - P.startDist) * double(it) / double(iters - 1);
         const double maxD2 = maxD * maxD;
         const glm::dmat3 R = glm::mat3_cast(T.q);
         double H[6][6] = {};
         double g[6] = {};
-        inliers = 0;
         sse = 0.0;
+        corrs.clear();
 
         for (size_t i = 0; i < src.v.size(); ++i) {
             const glm::vec3& ns = src.n[i];
@@ -274,32 +354,63 @@ LidarOdometry::IcpResult LidarOdometry::align(const Frame& src, const Keyframe& 
             if (glm::dot(d, d) > maxD2) continue;
             if (glm::dot(R * glm::dvec3(ns), nk) < m_cfg.minNormalDot) continue;
 
-            const double r = glm::dot(nk, d);
+            Corr c;
+            c.r = glm::dot(nk, d);
             const glm::dvec3 jr = glm::cross(q, nk);
-            const double J[6] = {jr.x, jr.y, jr.z, nk.x, nk.y, nk.z};
-            const double huber = 0.02;
-            const double w = std::fabs(r) < huber ? 1.0 : huber / std::fabs(r);
-            for (int a = 0; a < 6; ++a) {
-                g[a] += w * J[a] * r;
-                for (int b = 0; b <= a; ++b) H[a][b] += w * J[a] * J[b];
-            }
-            ++inliers;
-            sse += r * r;
+            c.J[0] = jr.x;
+            c.J[1] = jr.y;
+            c.J[2] = jr.z;
+            c.J[3] = nk.x;
+            c.J[4] = nk.y;
+            c.J[5] = nk.z;
+            corrs.push_back(c);
         }
-        if (inliers < m_cfg.minInliers) return res;
+        if (int(corrs.size()) < m_cfg.minInliers) return res;
+
+        // Оставляем лучшую долю соответствий: движущиеся предметы и выбросы LiDAR не тянут позу за собой
+        const size_t keep = std::max<size_t>(size_t(m_cfg.minInliers), size_t(double(corrs.size()) * m_cfg.trimRatio));
+        if (keep < corrs.size()) {
+            std::nth_element(corrs.begin(), corrs.begin() + std::ptrdiff_t(keep), corrs.end(),
+                             [](const Corr& a, const Corr& b) { return std::fabs(a.r) < std::fabs(b.r); });
+            corrs.resize(keep);
+        }
+        inliers = int(corrs.size());
+        for (const Corr& c : corrs) {
+            const double huber = 0.02;
+            const double w = std::fabs(c.r) < huber ? 1.0 : huber / std::fabs(c.r);
+            for (int a = 0; a < 6; ++a) {
+                g[a] += w * c.J[a] * c.r;
+                for (int b = 0; b <= a; ++b) H[a][b] += w * c.J[a] * c.J[b];
+            }
+            sse += c.r * c.r;
+        }
         for (int a = 0; a < 6; ++a)
             for (int b = a + 1; b < 6; ++b) H[a][b] = H[b][a];
 
-        // Мало геометрии (стена во весь кадр): смещение вдоль неё почти не наблюдается
-        const double Htt[3][3] = {{H[3][3], H[3][4], H[3][5]}, {H[4][3], H[4][4], H[4][5]}, {H[5][3], H[5][4], H[5][5]}};
-        degenerate = minEigen3(Htt) / inliers < 0.02;
-
-        // Приоры: поворот — к IMU, смещение — к предсказанию (IMU/скорость). В хорошо видимых направлениях
-        // решает геометрия (её вес в 10-30 раз больше), в слабых — предсказание, и шум ICP туда не копится.
-        const double lr = m_cfg.rotPrior * P.rotPriorScale * inliers;
-        // Смещение вдоль стены не наблюдается — держим его на предсказании, а не на шуме ICP
-        const double lt = m_cfg.transPrior * P.transPriorScale * inliers * (degenerate ? 20.0 : 1.0);
         const glm::dvec3 dt = T.t - keyFromCamInit.t;
+
+        // Направления смещения, которых геометрия почти не видит (стена во весь кадр, дальняя комната):
+        // там шум ICP уезжает на метры. Добавляем приор только вдоль них — к предсказанию по IMU/скорости.
+        const double Htt[3][3] = {{H[3][3], H[3][4], H[3][5]}, {H[4][3], H[4][4], H[4][5]}, {H[5][3], H[5][4], H[5][5]}};
+        double ev[3], evec[3][3];
+        eigen3(Htt, ev, evec);
+        const double weakLimit = m_cfg.weakDirection * inliers;
+        degenerate = false;
+        for (int i = 0; i < 3; ++i) {
+            if (ev[i] >= weakLimit) continue;
+            degenerate = true;
+            if (!P.pinWeak) continue;   // при поиске знакомого места позу и так не знаем — не прижимаем
+            const double extra = (weakLimit - ev[i]) * m_cfg.weakPriorGain;
+            const double along = dt.x * evec[0][i] + dt.y * evec[1][i] + dt.z * evec[2][i];
+            for (int a = 0; a < 3; ++a) {
+                g[a + 3] += extra * along * evec[a][i];
+                for (int b = 0; b < 3; ++b) H[a + 3][b + 3] += extra * evec[a][i] * evec[b][i];
+            }
+        }
+
+        // Обычные приоры: поворот — к IMU, смещение — к предсказанию (в хорошо видимых направлениях решает геометрия)
+        const double lr = m_cfg.rotPrior * P.rotPriorScale * inliers;
+        const double lt = m_cfg.transPrior * P.transPriorScale * inliers;
         for (int a = 0; a < 3; ++a) {
             H[a][a] += lr;
             g[a] += lr * omegaAcc[a];
@@ -324,7 +435,8 @@ LidarOdometry::IcpResult LidarOdometry::align(const Frame& src, const Keyframe& 
     res.inlierRatio = src.valid > 0 ? double(inliers) / src.valid : 0.0;
     res.degenerate = degenerate;
     res.ok = res.inlierRatio >= P.minInlierRatio && res.rmse <= m_cfg.maxRmse &&
-             angleOf(glm::conjugate(keyFromCamInit.q) * T.q) < glm::radians(P.maxAngleChangeDeg);
+             angleOf(glm::conjugate(keyFromCamInit.q) * T.q) < glm::radians(P.maxAngleChangeDeg) &&
+             glm::length(T.t - keyFromCamInit.t) <= P.maxTranslationChange;
     return res;
 }
 
@@ -385,14 +497,31 @@ void LidarOdometry::updateFloor(const Frame& f, const Pose& pose)
 
 LidarOdometry::Result LidarOdometry::process(int64_t tNs, const float* depth, int width, int height,
                                             float fx, float fy, float cx, float cy, const glm::dquat& imuWorldFromCam,
-                                            const glm::dvec3* imuDelta)
+                                            const glm::dvec3* imuDelta, bool still)
 {
     Result out;
     out.tNs = tNs;
     if (!depth || width < 16 || height < 16 || fx <= 0.0f || fy <= 0.0f) return out;
 
+    std::vector<float> masked;
+    const float* src = depth;
+    if (m_cfg.maskMoving) {
+        masked.assign(depth, depth + size_t(width) * size_t(height));
+        maskDynamic(masked, width, height, fx, fy, cx, cy, imuWorldFromCam);
+        src = masked.data();
+    }
+    m_prevDepth.assign(depth, depth + size_t(width) * size_t(height));
+    m_prevW = width;
+    m_prevH = height;
+    m_prevFx = fx;
+    m_prevFy = fy;
+    m_prevCx = cx;
+    m_prevCy = cy;
+    m_prevImu = imuWorldFromCam;
+    m_havePrev = true;
+
     Frame cur;
-    buildFrame(depth, width, height, fx, fy, cx, cy, cur);
+    buildFrame(src, width, height, fx, fy, cx, cy, cur);
     out.validPoints = cur.valid;
 
     if (!m_havePose) {
@@ -421,8 +550,15 @@ LidarOdometry::Result LidarOdometry::process(int64_t tNs, const float* depth, in
     const double dt = std::clamp(double(tNs - m_lastT) * 1e-9, 0.0, 0.2);
     // Предсказание: поворот — гироскоп (относительный, без накопленного дрейфа), смещение — постоянная скорость
     Pose pred;
-    pred.q = glm::normalize(m_pose.q * (glm::conjugate(m_lastImu) * imuWorldFromCam));
-    pred.t = m_pose.t + (imuDelta ? *imuDelta : m_velocity * dt);
+    if (still) {
+        // IMU: телефон стоял. Тремор не копируем, скорость обнуляем — иначе шум ICP уезжает на метры
+        pred.q = m_pose.q;
+        pred.t = m_pose.t;
+        m_velocity = glm::dvec3(0.0);
+    } else {
+        pred.q = glm::normalize(m_pose.q * (glm::conjugate(m_lastImu) * imuWorldFromCam));
+        pred.t = m_pose.t + (imuDelta ? *imuDelta : m_velocity * dt);
+    }
     m_lastImu = imuWorldFromCam;
     m_lastT = tNs;
 
@@ -446,9 +582,17 @@ LidarOdometry::Result LidarOdometry::process(int64_t tNs, const float* depth, in
         }
     }
 
+    if (icp.ok && still) {
+        // Телефон стоял, а ICP «нашёл» движение — на дальней плоской сцене это шум, а не правда
+        const Pose pose = compose(m_keyframes[size_t(keyIndex)].pose, icp.keyFromCam);
+        if (glm::length(pose.t - pred.t) > 0.015 || angleOf(glm::conjugate(pred.q) * pose.q) > glm::radians(0.7)) {
+            icp.ok = false;
+        }
+    }
+
     if (icp.ok) {
         const Pose pose = compose(m_keyframes[size_t(keyIndex)].pose, icp.keyFromCam);
-        if (dt > 1e-3) {
+        if (dt > 1e-3 && !still) {
             glm::dvec3 v = (pose.t - m_pose.t) / dt;
             const double speed = glm::length(v);
             if (speed > 3.0) v *= 3.0 / speed;
@@ -606,7 +750,7 @@ bool LidarOdometry::relocalize(const float* depth, int width, int height, float 
 
     constexpr int kYaws = 18;   // через 20°
     // Широкое окно ассоциации, слабый приор поворота (рысканье неизвестно), строже по качеству
-    const AlignParams P{0.6f, 30, 0.05, 0.1, 25.0, 0.55};
+    const AlignParams P{0.6f, 30, 0.05, 0.1, 25.0, 0.55, 0.6, false};
     const int total = int(m_keyframes.size()) * kYaws;
     double best = 0.0;
     for (int n = 0; n < budget && n < total; ++n) {

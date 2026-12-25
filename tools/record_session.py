@@ -506,7 +506,9 @@ def analyze(rec, stages, name="", session=None):
         imu = imu_stage(snaps, k) if snaps else None
         exp = (st["right"], st["forward"], st["up"], st["yaw"])
         if mirror:
-            exp = (-exp[0], -exp[1], exp[2], -exp[3])
+            # «вправо» и «вперёд» у человека со стороны камеры — обратные осям глаза; поворот по часовой стрелке
+            # (его «вправо») в осях глаза положителен, поэтому знак поворота не меняем
+            exp = (-exp[0], -exp[1], exp[2], exp[3])
         out.append("")
         out.append(f"Этап {k}: {st['text']}  ({(t1 - t0) * 1e-9:.1f} с)")
         out.append(fmt_row("ожидалось", exp))

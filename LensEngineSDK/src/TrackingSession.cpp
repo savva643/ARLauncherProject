@@ -110,6 +110,37 @@ void TrackingSession::addImu(int64_t phoneTimeNs, const glm::dvec3& gyro, const 
     m_head.addImu(phoneTimeNs, gyro, accel, hasAccel);
     if (m_vio && hasAccel) m_vio->addImu(phoneTimeNs, gyro, accel);
     m_lastImuT = phoneTimeNs;
+    if (hasAccel) {
+        std::lock_guard<std::mutex> lock(m_imuWinMutex);
+        m_imuWin.push_back({phoneTimeNs, gyro, accel});
+        while (m_imuWin.size() > 96) m_imuWin.pop_front();
+    }
+}
+
+// Покой между двумя моментами — строго: гироскоп (без bias) в среднем тише 1°/с и акселерометр
+// по каждой оси почти не шумит. Равномерное медленное движение IMU отличить от покоя не может, поэтому
+// порог жёсткий: лучше недозащитить, чем заморозить настоящее движение
+bool TrackingSession::imuStill(int64_t fromNs, int64_t toNs) const
+{
+    std::lock_guard<std::mutex> lock(m_imuWinMutex);
+    const glm::dvec3 bias = m_head.gyroBias();
+    double sum = 0.0;
+    glm::dvec3 mean(0.0);
+    int n = 0;
+    for (const ImuLite& s : m_imuWin) {
+        if (s.tNs < fromNs || s.tNs > toNs) continue;
+        sum += glm::length(s.gyro - bias);
+        mean += s.accel;
+        ++n;
+    }
+    if (n < 5) return false;
+    mean /= double(n);
+    double var = 0.0;
+    for (const ImuLite& s : m_imuWin) {
+        if (s.tNs < fromNs || s.tNs > toNs) continue;
+        var += glm::dot(s.accel - mean, s.accel - mean);
+    }
+    return sum / n < 0.02 && std::sqrt(var / n) < 0.04;
 }
 
 void TrackingSession::addFrame(int64_t phoneTimeNs, const uint8_t* y, int width, int height, int stride,
@@ -179,11 +210,12 @@ void TrackingSession::addDepth(int64_t phoneTimeNs, const float* depth, int widt
     glm::dvec3 p0, p1, imuDelta;
     const bool haveDelta = m_lastDepthT != 0 && m_head.positionAt(m_lastDepthT, p0) && m_head.positionAt(phoneTimeNs, p1);
     if (haveDelta) imuDelta = m_head.worldToFixDirection(p1 - p0);
+    const bool still = m_lastDepthT != 0 && imuStill(m_lastDepthT, phoneTimeNs);
     m_lastDepthT = phoneTimeNs;
 
     std::lock_guard<std::mutex> lock(m_lidarMutex);
     const LidarOdometry::Result r = m_lidar.process(phoneTimeNs, depth, width, height, fx, fy, cx, cy, imuWorldFromCam,
-                                                    haveDelta ? &imuDelta : nullptr);
+                                                    haveDelta ? &imuDelta : nullptr, still);
     m_lidarKeyframes = r.keyframes;
     m_lidarInlier = r.inlierRatio;
     m_lidarValid = r.validPoints;
