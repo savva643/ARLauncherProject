@@ -65,10 +65,33 @@ def stages_path():
     return Path.home() / ".config" / "glaski" / "record_stages.json"
 
 
+def session_path():
+    return Path.home() / ".config" / "glaski" / "record_session.json"
+
+
+def load_session():
+    """Общие настройки записи. user_side: с какой стороны человек — со стороны экрана или со стороны камеры."""
+    try:
+        s = json.loads(session_path().read_text(encoding="utf-8"))
+        if isinstance(s, dict):
+            return {"user_side": "camera" if s.get("user_side") == "camera" else "screen"}
+    except (OSError, ValueError):
+        pass
+    return {"user_side": "screen"}
+
+
+def save_session(user_side):
+    p = session_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"user_side": user_side}, ensure_ascii=False), encoding="utf-8")
+
+
 def load_stages():
-    """Сценарий по умолчанию или свой из ~/.config/glaski/record_stages.json."""
+    """Сценарий по умолчанию или свой из ~/.config/glaski/record_stages.json (список или {"stages": [...]})."""
     try:
         custom = json.loads(stages_path().read_text(encoding="utf-8"))
+        if isinstance(custom, dict):
+            custom = custom.get("stages")
         if isinstance(custom, list) and custom:
             out = []
             for s in custom:
@@ -385,16 +408,20 @@ def vec_dict(v):
     return {"right_m": v[0], "forward_m": v[1], "up_m": v[2], "yaw_deg": v[3]}
 
 
-def analyze(rec, stages, name=""):
+def analyze(rec, stages, name="", session=None):
     """Возвращает (строки отчёта, данные для JSON)."""
     markers = rec["markers"]
     out = []
     if name:
         out.append(f"Запись: {name}")
+    # Поза трекера считается в осях глаза — от того, кто смотрит в экран телефона. Если человек стоит со стороны
+    # камеры (телефон смотрит на него), его «вправо» и «вперёд» — это «влево» и «назад» в осях глаза.
+    session = session or load_session()
+    mirror = session.get("user_side") == "camera"
+    result = {"stages": [], "summary": {}, "verdict": [], "session": dict(session)}
     size = f" ({rec['depth'][0][1]}x{rec['depth'][0][2]})" if rec["depth"] else ""
     out.append(f"IMU: {len(rec['imu'])} сэмплов, кадров глубины: {len(rec['depth'])}{size}, "
                f"поз трекера: {len(rec['poses'])}, меток: {len(markers)}")
-    result = {"stages": [], "summary": {}, "verdict": []}
     if not markers:
         out.append("Меток этапов нет — запись слишком короткая или лаунчер не получал команды.")
         return out, result
@@ -404,6 +431,11 @@ def analyze(rec, stages, name=""):
         result["summary"]["duration_s"] = span
     if not any(p[1] for p in rec["poses"]):
         out.append("ВНИМАНИЕ: ни одной позы с позицией — трекинг остался 3DoF, камера в пространстве не двигалась.")
+
+    out.append("Направления «вправо / вперёд / поворот» — "
+               + ("от вас: телефон смотрит камерой на вас" if mirror
+                  else "с точки зрения того, кто смотрит в экран телефона")
+               + "; «вверх» — от пола")
 
     # Карты глубины: есть ли в них вообще точки
     dp = rec["depth"]
@@ -473,6 +505,8 @@ def analyze(rec, stages, name=""):
         lid, stats = lidar_stage(rec, k, t0, t1)
         imu = imu_stage(snaps, k) if snaps else None
         exp = (st["right"], st["forward"], st["up"], st["yaw"])
+        if mirror:
+            exp = (-exp[0], -exp[1], exp[2], -exp[3])
         out.append("")
         out.append(f"Этап {k}: {st['text']}  ({(t1 - t0) * 1e-9:.1f} с)")
         out.append(fmt_row("ожидалось", exp))
@@ -570,7 +604,7 @@ def analyze(rec, stages, name=""):
 
 def report_lines(path):
     rec = parse(path)
-    lines, _ = analyze(rec, load_stages(), path)
+    lines, _ = analyze(rec, load_stages(), path, load_session())
     return lines
 
 
@@ -585,7 +619,7 @@ def _r(x, nd=6):
 def export_json(path, out_path):
     """Данные для разбора на другой машине: сводка, этапы, ряды поз, IMU и статистика глубины."""
     rec = parse(path)
-    lines, result = analyze(rec, load_stages(), path)
+    lines, result = analyze(rec, load_stages(), path, load_session())
     data = {
         "format": "glaski-record-1",
         "source": Path(path).name,

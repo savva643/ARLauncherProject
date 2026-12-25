@@ -374,13 +374,22 @@ def run_gui():
                                    "на экране лаунчера. В запись оно тоже попадает.")
     rec_path = tk.StringVar(value="")
 
+    rec_side = tk.BooleanVar(value=rs.load_session().get("user_side") == "camera")
+
+    def rec_side_changed():
+        rs.save_session("camera" if rec_side.get() else "screen")
+        lines.put(("[Запись] направления в отчёте: "
+                   + ("от вас (телефон смотрит камерой на вас)\n" if rec_side.get()
+                      else "от того, кто смотрит в экран телефона\n"), None))
+
     def rec_push():
         stages = rs.load_stages()
         k = min(rec_state["stage"], len(stages) - 1)
         st = stages[k]
         rs.write_cmd(rec_state["path"], k, st["text"], rs.expect_text(st))
         rec_title.set(f"Этап {k} из {len(stages) - 1}: {st['text']}")
-        rec_hint.set("Ожидаем: " + rs.expect_text(st) + ". Сделали — нажмите «Следующий этап».")
+        rec_hint.set("Ожидаем: " + rs.expect_text(st) + (" (от вас)" if rec_side.get() else "")
+                     + ". Сделали — нажмите «Следующий этап».")
         rec_path.set(rec_state["path"] or "")
 
     def rec_start():
@@ -453,6 +462,8 @@ def run_gui():
                command=lambda: rec_export_ask(rec_state["last"]) if rec_state.get("last") else messagebox.showinfo(
                    "GlaskiOS", "Сначала запишите тест — выгружать пока нечего")).pack(side="left", padx=3)
     ttk.Label(rec_tab, textvariable=rec_path, style="Hint.TLabel").pack(anchor="w", padx=10)
+    ttk.Checkbutton(rec_tab, text="Телефон смотрит камерой на меня — считать «вправо / вперёд / поворот» от меня",
+                    variable=rec_side, command=rec_side_changed).pack(anchor="w", padx=10, pady=4)
     plan = "\n".join(f"{i}. {s['text']}  —  {rs.expect_text(s)}" for i, s in enumerate(rs.load_stages()))
     ttk.Label(rec_tab, text="Сценарий (свой — в ~/.config/glaski/record_stages.json):\n" + plan, justify="left",
               wraplength=900).pack(anchor="w", padx=10, pady=10)
